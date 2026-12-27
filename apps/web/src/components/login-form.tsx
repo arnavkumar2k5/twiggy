@@ -4,37 +4,58 @@ import { useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Loader2, Sparkles } from 'lucide-react';
+import { fetchWithBackendWakeUp } from '@/lib/cold-start';
 
 export function LoginForm() {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [wakingMessage, setWakingMessage] = useState<string | null>(null);
+  const [canRetry, setCanRetry] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const performLogin = async () => {
     setSubmitting(true);
     setError(null);
+    setCanRetry(false);
+    setWakingMessage(null);
 
     try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
-      });
-      const data = (await res.json()) as { error?: { message?: string } };
+      const res = await fetchWithBackendWakeUp(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+        },
+        {
+          onWakingUp: (msg) => setWakingMessage(msg),
+          onAwake: () => setWakingMessage(null),
+        },
+      );
+      const data = (await res.json()) as { error?: { code?: string; message?: string } };
       if (!res.ok) {
         setError(data.error?.message ?? 'Invalid email or password.');
+        setCanRetry(res.status >= 502 && res.status <= 504);
         return;
       }
       router.push('/');
       router.refresh();
-    } catch {
-      setError('Could not sign in. Please try again.');
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message ? err.message : 'Could not sign in. Please try again.',
+      );
+      setCanRetry(true);
     } finally {
+      setWakingMessage(null);
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    await performLogin();
   };
 
   return (
@@ -83,12 +104,36 @@ export function LoginForm() {
             />
           </div>
 
+          {wakingMessage && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-2 rounded-xl border border-brand/30 bg-brand-soft/60 px-3.5 py-2.5 text-xs text-ink"
+            >
+              <Loader2
+                className="h-3.5 w-3.5 shrink-0 animate-spin text-brand"
+                aria-hidden="true"
+              />
+              <span>{wakingMessage}</span>
+            </div>
+          )}
+
           {error && (
             <div
               role="alert"
-              className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700"
             >
-              {error}
+              <span>{error}</span>
+              {canRetry && (
+                <button
+                  type="button"
+                  onClick={() => void performLogin()}
+                  disabled={submitting}
+                  className="rounded-lg bg-surface px-2.5 py-1 text-[11px] font-semibold text-red-700 ring-1 ring-red-200 hover:bg-red-100 disabled:opacity-50"
+                >
+                  Retry
+                </button>
+              )}
             </div>
           )}
 

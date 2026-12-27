@@ -23,6 +23,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { ColdStartTimeoutError, fetchWithBackendWakeUp } from '@/lib/cold-start';
 import { formatInr } from '@/lib/order-status';
 import { consumeSseStream } from '@/lib/sse';
 import {
@@ -84,7 +85,12 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [wakingMessage, setWakingMessage] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [failedChatRetry, setFailedChatRetry] = useState<{
+    message: string;
+    userMsgId: string;
+  } | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmationSummary | null>(
     null,
   );
@@ -301,7 +307,14 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
   const fetchCart = useCallback(async () => {
     setCartError(null);
     try {
-      const res = await fetch('/api/cart', { cache: 'no-store' });
+      const res = await fetchWithBackendWakeUp(
+        '/api/cart',
+        { cache: 'no-store' },
+        {
+          onWakingUp: (msg) => setWakingMessage(msg),
+          onAwake: () => setWakingMessage(null),
+        },
+      );
       if (res.status === 401) {
         router.push('/login');
         return;
@@ -358,6 +371,7 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
     stopVoiceOutput();
     setVoiceError(null);
     setChatError(null);
+    setFailedChatRetry(null);
     setPendingConfirmation(null);
     setPlacedOrderIds([]);
     try {
@@ -391,6 +405,7 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
     setPendingConfirmation(null);
     setPlacedOrderIds([]);
     setChatError(null);
+    setFailedChatRetry(null);
     setLeftDrawerOpen(false);
   };
 
@@ -421,10 +436,13 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
     cancelVoiceInput();
     setVoiceError(null);
     setChatError(null);
+    setFailedChatRetry(null);
+    setWakingMessage(null);
     setInput('');
 
+    const userMsgId = `user-${Date.now()}`;
     const userMsg: ChatMessage = {
-      id: `user-${Date.now()}`,
+      id: userMsgId,
       role: 'user',
       content: trimmed,
       createdAt: new Date().toISOString(),
@@ -461,12 +479,20 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
         requestBody.preferredLanguage = voiceMode;
       }
 
-      const res = await fetch('/api/agent/chat/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal,
-      });
+      const res = await fetchWithBackendWakeUp(
+        '/api/agent/chat/stream',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(requestBody),
+          signal: controller.signal,
+        },
+        {
+          signal: controller.signal,
+          onWakingUp: (msg) => setWakingMessage(msg),
+          onAwake: () => setWakingMessage(null),
+        },
+      );
 
       if (res.status === 401) {
         router.push('/login');
@@ -608,12 +634,16 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
       } else {
         const message = error instanceof Error ? error.message : 'Something went wrong.';
         setChatError(message);
+        if (error instanceof ColdStartTimeoutError || /unable to reach/i.test(message)) {
+          setFailedChatRetry({ message: trimmed, userMsgId });
+        }
         setMessages((prev) =>
           prev.filter((m) => !(m.id === assistantMsgId && !m.content && !m.toolTraces?.length)),
         );
       }
     } finally {
       abortRef.current = null;
+      setWakingMessage(null);
       setStreaming(false);
     }
   };
@@ -1016,7 +1046,7 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
                     ) : msg.role === 'assistant' && streaming ? (
                       <span className="inline-flex items-center gap-1.5 text-xs text-muted">
                         <Loader2 className="h-3.5 w-3.5 animate-spin text-brand" />
-                        Thinking...
+                        {wakingMessage ?? 'Thinking...'}
                       </span>
                     ) : null}
                   </div>
@@ -1082,9 +1112,23 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
             {chatError && (
               <div
                 role="alert"
-                className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700"
               >
-                {chatError}
+                <span>{chatError}</span>
+                {failedChatRetry && !streaming && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const retryTarget = failedChatRetry;
+                      setMessages((prev) => prev.filter((m) => m.id !== retryTarget.userMsgId));
+                      setFailedChatRetry(null);
+                      void sendMessage(retryTarget.message);
+                    }}
+                    className="rounded-lg bg-surface px-3 py-1 text-[11px] font-semibold text-red-700 ring-1 ring-red-200 hover:bg-red-100"
+                  >
+                    Retry
+                  </button>
+                )}
               </div>
             )}
 
