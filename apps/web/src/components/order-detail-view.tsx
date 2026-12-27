@@ -42,15 +42,16 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
   }, [fetchOrder]);
 
   // Poll strictly while the order is active; stop automatically at DELIVERED / CANCELLED.
+  const orderStatus = order?.status;
   useEffect(() => {
-    if (!order || isTerminalOrderStatus(order.status)) {
+    if (!orderStatus || isTerminalOrderStatus(orderStatus)) {
       return;
     }
     const timer = setInterval(() => {
       void fetchOrder();
     }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [order, fetchOrder]);
+  }, [orderStatus, fetchOrder]);
 
   const handleCancel = async () => {
     if (!order) return;

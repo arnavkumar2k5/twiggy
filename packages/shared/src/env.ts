@@ -40,6 +40,8 @@ export const commerceApiEnvSchema = z.object({
     .int()
     .positive()
     .default(DEFAULT_HIGH_VALUE_ORDER_THRESHOLD_INR),
+  // Order status simulator step duration in ms. 0 = disabled (orders stay PLACED until advanced manually).
+  // > 0 = DB-backed elapsed-time progression (1 step per interval: PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED).
   ORDER_SIMULATOR_STEP_MS: z.coerce.number().int().min(0).default(0),
   // Server-side Genie Agent configuration (Phase 4). Never expose GEMINI_API_KEY to clients.
   GEMINI_API_KEY: z.string().min(1).optional(),

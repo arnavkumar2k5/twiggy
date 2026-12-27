@@ -6,6 +6,7 @@ import { prisma } from '@twiggy/database';
 import { commerceApiEnvSchema, parseEnv } from '@twiggy/shared';
 import { createApp } from './app.js';
 import { parseCsvOrigins } from './middleware/security.js';
+import { syncAllActiveSimulatedOrders } from './services/order-simulator.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -37,7 +38,24 @@ const app = createApp({
 });
 
 const server = app.listen(listenPort, '0.0.0.0', () => {
-  console.info(`commerce-api listening on http://0.0.0.0:${listenPort}`);
+  console.info(
+    `commerce-api listening on http://0.0.0.0:${listenPort} (orderSimulator=${
+      env.ORDER_SIMULATOR_STEP_MS > 0 ? `enabled:${env.ORDER_SIMULATOR_STEP_MS}ms` : 'disabled'
+    })`,
+  );
+  if (env.ORDER_SIMULATOR_STEP_MS > 0) {
+    void syncAllActiveSimulatedOrders(prisma, env.ORDER_SIMULATOR_STEP_MS)
+      .then(({ checked, advanced }) => {
+        if (advanced > 0) {
+          console.info(
+            `order-simulator startup catch-up advanced ${advanced}/${checked} active order(s)`,
+          );
+        }
+      })
+      .catch((error) => {
+        console.error('order-simulator startup catch-up failed:', error);
+      });
+  }
 });
 
 const shutdown = () => {

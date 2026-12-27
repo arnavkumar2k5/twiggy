@@ -54,6 +54,7 @@ export function createOrderRouter(deps: OrderServiceDeps, requireAuth: RequestHa
         deps.prisma,
         req.auth.userId,
         req.query as unknown as { page: number; limit: number },
+        deps.simulatorStepMs,
       );
       res.status(200).json(result);
     }),
@@ -64,7 +65,12 @@ export function createOrderRouter(deps: OrderServiceDeps, requireAuth: RequestHa
     validateParams(cuidIdParamsSchema),
     asyncHandler(async (req, res) => {
       if (!req.auth) throw new ApiError(401, 'UNAUTHORIZED', 'Authentication required.');
-      const order = await getOrderById(deps.prisma, req.auth.userId, req.params.id as string);
+      const order = await getOrderById(
+        deps.prisma,
+        req.auth.userId,
+        req.params.id as string,
+        deps.simulatorStepMs,
+      );
       res.status(200).json(order);
     }),
   );
@@ -80,6 +86,7 @@ export function createOrderRouter(deps: OrderServiceDeps, requireAuth: RequestHa
         req.auth.userId,
         req.params.id as string,
         req.body.reason,
+        deps.simulatorStepMs,
       );
       res.status(200).json(order);
     }),

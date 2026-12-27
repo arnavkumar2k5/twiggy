@@ -47,6 +47,8 @@ export {
   isOrderCancellable,
   isValidOrderTransition,
   startOrderSimulator,
+  syncAllActiveSimulatedOrders,
+  syncSimulatedOrderStatus,
 } from './services/order-simulator.service.js';
 export {
   allowedVegTypesForDiet,

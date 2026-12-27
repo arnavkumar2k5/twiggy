@@ -365,7 +365,12 @@ export function registerTwiggyTools(server: McpServer, deps: ToolRegistrationDep
     async (rawArgs) =>
       runTool(async () => {
         const args = assertStrict(trackOrderShape, rawArgs);
-        const order = await getOrderById(prisma, auth.userId, args.orderId);
+        const order = await getOrderById(
+          prisma,
+          auth.userId,
+          args.orderId,
+          orderDeps.simulatorStepMs,
+        );
 
         const text = `Order ${order.id} — Status: ${order.status} | Restaurant: ${order.restaurant?.name ?? order.restaurantId} | Total: ₹${order.totalInr} | Estimated delivery: ${order.estimatedMinutes ?? 'N/A'} min.`;
         return okResult(text, order);
@@ -384,7 +389,13 @@ export function registerTwiggyTools(server: McpServer, deps: ToolRegistrationDep
     async (rawArgs) =>
       runTool(async () => {
         const args = assertStrict(cancelOrderShape, rawArgs);
-        const order = await cancelOrder(prisma, auth.userId, args.orderId, args.reason);
+        const order = await cancelOrder(
+          prisma,
+          auth.userId,
+          args.orderId,
+          args.reason,
+          orderDeps.simulatorStepMs,
+        );
 
         const text = `Order ${order.id} cancelled successfully. Current status: ${order.status}.`;
         return okResult(text, order);

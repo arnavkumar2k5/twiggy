@@ -4,7 +4,7 @@ import { computeCartSnapshotHash, generateConfirmationToken, hashToken } from '.
 import { assertDishAllowedForProfile } from '../utils/dietary.js';
 import { calculateDeliveryEta } from '../utils/eta.js';
 import { computeOrderTotals } from '../utils/pricing.js';
-import { isOrderCancellable, startOrderSimulator } from './order-simulator.service.js';
+import { isOrderCancellable, syncSimulatedOrderStatus } from './order-simulator.service.js';
 
 export interface OrderServiceDeps {
   prisma: PrismaClient;
@@ -512,14 +512,10 @@ export async function placeOrder(deps: OrderServiceDeps, userId: string, input: 
     return createdOrder;
   });
 
-  if (deps.simulatorStepMs > 0) {
-    startOrderSimulator({
-      prisma: deps.prisma,
-      orderId: placedOrder.id,
-      stepIntervalMs: deps.simulatorStepMs,
-    });
-  }
-
+  // Simulated progression is persisted deterministically from `placedAt` when
+  // `ORDER_SIMULATOR_STEP_MS > 0` (via `syncSimulatedOrderStatus` on read/cancel/startup),
+  // avoiding fragile in-memory timers that are lost on restarts or Render sleep.
+  // When `ORDER_SIMULATOR_STEP_MS === 0`, automatic simulation is disabled.
   return formatOrderResponse(placedOrder);
 }
 
@@ -527,11 +523,12 @@ export async function listOrders(
   prisma: PrismaClient,
   userId: string,
   query: { page: number; limit: number },
+  simulatorStepMs = 0,
 ) {
   const skip = (query.page - 1) * query.limit;
   const where = { userId };
 
-  const [total, orders] = await Promise.all([
+  let [total, orders] = await Promise.all([
     prisma.order.count({ where }),
     prisma.order.findMany({
       where,
@@ -545,6 +542,38 @@ export async function listOrders(
     }),
   ]);
 
+  if (simulatorStepMs > 0 && orders.length > 0) {
+    const activeOrders = orders.filter(
+      (o) => o.status !== 'DELIVERED' && o.status !== 'CANCELLED' && o.placedAt !== null,
+    );
+    if (activeOrders.length > 0) {
+      const results = await Promise.all(
+        activeOrders.map((o) =>
+          syncSimulatedOrderStatus(prisma, {
+            orderId: o.id,
+            userId,
+            stepIntervalMs: simulatorStepMs,
+          }),
+        ),
+      );
+      if (results.some((r) => r.changed)) {
+        [total, orders] = await Promise.all([
+          prisma.order.count({ where }),
+          prisma.order.findMany({
+            where,
+            skip,
+            take: query.limit,
+            orderBy: { createdAt: 'desc' },
+            include: {
+              restaurant: true,
+              items: true,
+            },
+          }),
+        ]);
+      }
+    }
+  }
+
   return {
     items: orders.map(formatOrderResponse),
     pagination: {
@@ -556,7 +585,20 @@ export async function listOrders(
   };
 }
 
-export async function getOrderById(prisma: PrismaClient, userId: string, orderId: string) {
+export async function getOrderById(
+  prisma: PrismaClient,
+  userId: string,
+  orderId: string,
+  simulatorStepMs = 0,
+) {
+  if (simulatorStepMs > 0) {
+    await syncSimulatedOrderStatus(prisma, {
+      orderId,
+      userId,
+      stepIntervalMs: simulatorStepMs,
+    });
+  }
+
   const order = await prisma.order.findFirst({
     where: { id: orderId, userId },
     include: {
@@ -577,7 +619,16 @@ export async function cancelOrder(
   userId: string,
   orderId: string,
   reason?: string,
+  simulatorStepMs = 0,
 ) {
+  if (simulatorStepMs > 0) {
+    await syncSimulatedOrderStatus(prisma, {
+      orderId,
+      userId,
+      stepIntervalMs: simulatorStepMs,
+    });
+  }
+
   const order = await prisma.order.findFirst({
     where: { id: orderId, userId },
     select: { id: true, status: true },

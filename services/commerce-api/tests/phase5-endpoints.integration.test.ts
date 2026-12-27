@@ -347,4 +347,94 @@ describe.skipIf(!hasDatabaseUrl)('Phase 5 Backend Additions (Profile PATCH & Age
     expect(expiredReload.status).toBe(200);
     expect(expiredReload.body.pendingConfirmation).toBeNull();
   });
+
+  it('persists elapsed-time order simulator transitions on GET /api/orders/:id and blocks cancel after PREPARING', async () => {
+    const simApp = createApp({
+      prisma,
+      jwtSecret: testJwtSecret,
+      simulatorStepMs: 10_000,
+    });
+
+    const signup = await request(simApp)
+      .post('/api/auth/signup')
+      .send({
+        email: `test-sim-${randomUUID()}@example.com`,
+        password: `Pass-${randomUUID().slice(0, 8)}`,
+        name: 'Sim Tester',
+        diet: 'nonveg',
+        allergens: [],
+        city: 'Delhi',
+        deliveryAddress: '10 Connaught Place, Delhi',
+      });
+    expect(signup.status).toBe(201);
+    const token = signup.body.token as string;
+    const userId = signup.body.user.id as string;
+    createdUserIds.push(userId);
+
+    const dish = await prisma.dish.findFirst({
+      where: { restaurant: { isOpen: true } },
+      select: { id: true },
+    });
+    expect(dish).not.toBeNull();
+
+    await request(simApp)
+      .post('/api/cart/items')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ dishId: dish!.id, quantity: 1 });
+
+    const preview = await request(simApp)
+      .post('/api/orders/preview')
+      .set('Authorization', `Bearer ${token}`)
+      .send({});
+    expect(preview.status).toBe(200);
+
+    const placed = await request(simApp)
+      .post('/api/orders/place')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ confirmationId: preview.body.confirmationId, confirmHighValue: true });
+    expect(placed.status).toBe(201);
+    expect(placed.body.status).toBe('PLACED');
+    const orderId = placed.body.id as string;
+
+    // Simulate 25 seconds having elapsed (e.g. Render slept/restarted after placement).
+    await prisma.order.update({
+      where: { id: orderId },
+      data: { placedAt: new Date(Date.now() - 25_000) },
+    });
+
+    const polled = await request(simApp)
+      .get(`/api/orders/${orderId}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(polled.status).toBe(200);
+    expect(polled.body.status).toBe('PREPARING');
+    expect(polled.body.timestamps.acceptedAt).toBeTruthy();
+    expect(polled.body.timestamps.preparingAt).toBeTruthy();
+
+    // Cancellation must now be rejected because elapsed state reached PREPARING.
+    const cancelRes = await request(simApp)
+      .post(`/api/orders/${orderId}/cancel`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ reason: 'Too late' });
+    expect(cancelRes.status).toBe(409);
+
+    // Zero-delay app must NOT auto-advance a fresh PLACED order.
+    const zeroDelayCheck = await request(app)
+      .get(`/api/orders/${orderId}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(zeroDelayCheck.status).toBe(200);
+    expect(zeroDelayCheck.body.status).toBe('PREPARING');
+
+    // Simulate elapsed time past full delivery (60s).
+    await prisma.order.update({
+      where: { id: orderId },
+      data: { placedAt: new Date(Date.now() - 60_000) },
+    });
+    const delivered = await request(simApp)
+      .get(`/api/orders/${orderId}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(delivered.status).toBe(200);
+    expect(delivered.body.status).toBe('DELIVERED');
+    expect(delivered.body.timestamps.outForDeliveryAt).toBeTruthy();
+    expect(delivered.body.timestamps.deliveredAt).toBeTruthy();
+  });
 });
