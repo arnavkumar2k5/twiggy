@@ -1,30 +1,75 @@
 # Twiggy Genie — Deployment Guide
 
-> **Note:** No live public deployment has been executed from this local workspace because the folder is not connected to a Git repository and neither the `vercel` nor `render` CLI/credentials are configured. Use this blueprint once you push to GitHub/GitLab and connect your accounts.
+## Deployed Architecture
 
-## Architecture
+| Component                                  | Platform             | Live URL                                            | Notes                                                                                                                  |
+| ------------------------------------------ | -------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| **Frontend (`apps/web`)**                  | Vercel               | https://twiggy-umber.vercel.app                     | Next.js 15 App Router + same-origin `HttpOnly` cookie BFF (`/api/auth/*`, `/api/agent/chat/stream`, `/api/[...path]`). |
+| **Commerce API (`services/commerce-api`)** | Render (Web Service) | https://twiggy-genie-commerce-api-crax.onrender.com | Binds `0.0.0.0:$PORT`, health check `/health`, runs Genie agent + Gemini + REST APIs + startup simulator catch-up.     |
+| **MCP Server (`services/mcp-server`)**     | Render (Web Service) | https://twiggy-genie-mcp-sblu.onrender.com/mcp      | Binds `0.0.0.0:$PORT`, health check `/health`, Streamable HTTP endpoint `/mcp`.                                        |
+| **Database**                               | Neon PostgreSQL      | _(Neon Dashboard)_                                  | Pooled `DATABASE_URL` (`-pooler` + `?sslmode=require&pgbouncer=true`) + unpooled `DIRECT_URL` for Prisma migrations.   |
 
-- **Frontend (`apps/web`)** → Vercel (Next.js 15 App Router + same-origin HttpOnly cookie BFF)
-- **Commerce API (`services/commerce-api`)** → Render Web Service (uses `$PORT`, binds `0.0.0.0`, `/health`)
-- **MCP Server (`services/mcp-server`)** → Render Web Service (uses `$PORT`, binds `0.0.0.0`, `/health` and `/mcp`)
-- **Database** → Existing Neon PostgreSQL (pooled `DATABASE_URL` + unpooled `DIRECT_URL`)
+The repository is hosted publicly on GitHub at `https://github.com/arnavkumar2k5/twiggy` (`main` branch). Backend service definitions live in [render.yaml](../render.yaml).
 
-## Deployment Steps
+## Required Environment Variables
 
-1. **Initialize Git & push to GitHub** (verify `.env` is ignored via `.gitignore` — never commit secrets).
-2. **Apply pending migrations safely (if any):**
-   ```bash
-   pnpm db:migrate:deploy
-   ```
-3. **Deploy backend services on Render** using [render.yaml](file:///c:/Users/Arnav%20Kumar/Desktop/Twiggy/render.yaml):
-   - Set shared secrets in Render Dashboard: `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET` (**identical** on both services), `GEMINI_API_KEY` (Commerce API only).
-   - After `twiggy-genie-mcp` deploys, copy its HTTPS URL + `/mcp` into `twiggy-genie-commerce-api`'s `MCP_SERVER_URL`.
-   - Keep `ENABLE_EVAL_ENDPOINT=false` in production.
-4. **Deploy frontend on Vercel** (Root Directory: `apps/web`):
-   - Set server-side env var `COMMERCE_API_URL` to the deployed Commerce API HTTPS origin (never prefix secrets with `NEXT_PUBLIC_`).
-   - Do **not** set `GEMINI_API_KEY`, `JWT_SECRET`, or `DATABASE_URL` on Vercel.
-5. **Verify public deployment:**
-   - `GET <mcp-url>/health` → `200 ok`
-   - `GET <api-url>/health` → `200 ok`
-   - Unauthenticated `GET <web-url>/` → `307 /login`
-   - Full user flow: signup → login → profile preferences → streaming Genie chat → cart → preview → explicit confirmation → track order → logout.
+### Render — `twiggy-genie-mcp`
+
+- `NODE_ENV=production`
+- `MCP_HOST=0.0.0.0`
+- `DATABASE_URL` _(secret, pooled Neon URL)_
+- `DIRECT_URL` _(secret, unpooled Neon URL)_
+- `JWT_SECRET` _(secret, must match `twiggy-genie-commerce-api` exactly)_
+- `MCP_ALLOWED_ORIGINS` _(comma-separated browser origins if browser MCP clients connect; empty otherwise)_
+- `ORDER_CONFIRMATION_TTL_SECONDS=300`
+- `HIGH_VALUE_ORDER_THRESHOLD_INR=2000`
+- `ORDER_SIMULATOR_STEP_MS=15000` _(set to `0` to disable automatic elapsed-time progression)_
+- `RATE_LIMIT_WINDOW_MS=60000`
+- `RATE_LIMIT_MAX_REQUESTS=180`
+
+### Render — `twiggy-genie-commerce-api`
+
+- `NODE_ENV=production`
+- `DATABASE_URL` _(secret, pooled Neon URL)_
+- `DIRECT_URL` _(secret, unpooled Neon URL)_
+- `JWT_SECRET` _(secret, identical to `twiggy-genie-mcp`)_
+- `GEMINI_API_KEY` _(secret, server-side ONLY)_
+- `GEMINI_MODEL=gemini-3.5-flash-lite`
+- `MCP_SERVER_URL=https://twiggy-genie-mcp-sblu.onrender.com/mcp`
+- `AGENT_MAX_ITERATIONS=12`
+- `ENABLE_EVAL_ENDPOINT=false` _(set to `true` only when external evaluators need `POST /api/eval/token`)_
+- `CORS_ALLOWED_ORIGINS` _(leave empty when accessed strictly through Vercel BFF)_
+- `ORDER_CONFIRMATION_TTL_SECONDS=300`
+- `HIGH_VALUE_ORDER_THRESHOLD_INR=2000`
+- `ORDER_SIMULATOR_STEP_MS=15000` _(set explicitly in Render dashboard as well as `render.yaml`)_
+- `RATE_LIMIT_WINDOW_MS=60000`
+- `RATE_LIMIT_MAX_REQUESTS=120`
+
+### Vercel — `apps/web`
+
+- Root Directory: `apps/web`
+- `COMMERCE_API_URL=https://twiggy-genie-commerce-api-crax.onrender.com` _(server-side ONLY — do not prefix with `NEXT_PUBLIC_`)_
+- Do **not** configure `GEMINI_API_KEY`, `JWT_SECRET`, or `DATABASE_URL` on Vercel.
+
+## Database Migrations & Seeding
+
+```bash
+pnpm db:migrate:deploy
+pnpm db:seed
+```
+
+Both commands load `.env` safely via `packages/database/scripts/run-prisma.mjs` and are safe to run idempotently (`SEED_FORMAT=json` by default; never imports both JSON and CSV).
+
+## Post-Deploy Verification Checklist
+
+1. `GET https://twiggy-genie-mcp-sblu.onrender.com/health` → `200 OK`
+2. `GET https://twiggy-genie-commerce-api-crax.onrender.com/health` → `200 OK`
+3. Unauthenticated `GET https://twiggy-umber.vercel.app/` → redirects to `/login`
+4. Verify Render startup log on `twiggy-genie-commerce-api` prints `orderSimulator=enabled:15000ms` (or your configured value).
+5. End-to-end flow: signup → login → profile preferences → streaming Genie chat → cart → preview → UI cart mutation invalidation → fresh preview → explicit confirmation → Track Order page → simulated status progression & ETA countdown → logout.
+
+## Free-Tier Operational Notes
+
+- Render free web services sleep when idle; the first request after sleep incurs cold-start latency.
+- The DB-backed order simulator (`syncSimulatedOrderStatus`) handles sleeps and restarts gracefully by computing elapsed progress from `Order.placedAt` on startup, reads, and cancels.
+- Gemini Free Tier enforces strict RPM quotas (~15 RPM), which can return `429 RESOURCE_EXHAUSTED` under burst traffic.

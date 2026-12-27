@@ -29,6 +29,60 @@ const CLOSED_RESTAURANT_IDS = [
   'R117',
 ];
 
+const DEFAULT_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const DEFAULT_BILLING_TIER = (process.env.EVAL_BILLING_TIER || 'free').toLowerCase();
+const MAX_CHAT_RETRIES = Number(process.env.EVAL_MAX_RETRIES || 5);
+const DEFAULT_INTENT_DELAY_MS = Number(process.env.EVAL_INTENT_DELAY_MS || 4500);
+
+// Official paid-tier pricing (USD per 1M tokens) from https://ai.google.dev/gemini-api/docs/pricing
+const MODEL_PRICING_USD_PER_1M = {
+  'gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
+  'gemini-2.5-flash-lite': { input: 0.1, output: 0.4 },
+};
+
+function computeUsageCost(model, tokenUsage) {
+  const rates = MODEL_PRICING_USD_PER_1M[model];
+  if (!rates) {
+    return {
+      pricingAvailable: false,
+      billingTier: DEFAULT_BILLING_TIER,
+      billedCostUsd: DEFAULT_BILLING_TIER === 'free' ? 0 : null,
+      estimatedPaidEquivalentUsd: null,
+      inputRatePer1M: null,
+      outputRatePer1M: null,
+      note: `No published rate table entry configured for ${model}.`,
+    };
+  }
+  const inputCost = (tokenUsage.promptTokens / 1_000_000) * rates.input;
+  const outputCost = (tokenUsage.candidateTokens / 1_000_000) * rates.output;
+  const totalEquivalent = inputCost + outputCost;
+  return {
+    pricingAvailable: true,
+    billingTier: DEFAULT_BILLING_TIER,
+    billedCostUsd: DEFAULT_BILLING_TIER === 'free' ? 0 : totalEquivalent,
+    estimatedPaidEquivalentUsd: totalEquivalent,
+    inputRatePer1M: rates.input,
+    outputRatePer1M: rates.output,
+    note:
+      DEFAULT_BILLING_TIER === 'free'
+        ? `Free tier ($0.00 billed); paid-tier equivalent at $${rates.input.toFixed(2)}/1M input and $${rates.output.toFixed(2)}/1M output.`
+        : `Estimated at $${rates.input.toFixed(2)}/1M input and $${rates.output.toFixed(2)}/1M output.`,
+  };
+}
+
+function isTransientInfraError(status, errorCode) {
+  if (errorCode === 'MAX_ITERATIONS_EXCEEDED' || errorCode === 'REQUEST_CANCELLED') {
+    return false;
+  }
+  if (status === 429 || errorCode === 'GEMINI_RATE_LIMITED') {
+    return true;
+  }
+  if (status === 502 || status === 503 || status === 504 || errorCode === 'GEMINI_API_FAILED') {
+    return true;
+  }
+  return status === 0;
+}
+
 const prisma = new PrismaClient();
 
 function sleep(ms) {
@@ -92,25 +146,90 @@ async function cleanupUser(userId) {
   await prisma.user.deleteMany({ where: { id: userId } });
 }
 
-async function sendChat(token, message, conversationId, retries = 3) {
-  const started = Date.now();
-  const res = await fetch(`${API_BASE}/api/agent/chat`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(conversationId ? { message, conversationId } : { message }),
-  });
-  const latencyMs = Date.now() - started;
-  const body = await res.json().catch(() => ({}));
-  if ((res.status === 429 || res.status === 502) && retries > 0) {
-    const isRateLimit = res.status === 429 || body?.error?.code === 'GEMINI_RATE_LIMITED';
-    const waitMs = isRateLimit ? (4 - retries) * 25_000 : 2_000;
-    await sleep(waitMs);
-    return sendChat(token, message, conversationId, retries - 1);
+async function sendChat(token, message, conversationId, maxRetries = MAX_CHAT_RETRIES) {
+  let attempt = 0;
+  let totalLatencyMs = 0;
+  let lastStatus = 0;
+  let lastBody = {};
+  let lastErrorCode = null;
+  let lastIsInfra = false;
+
+  while (attempt <= maxRetries) {
+    attempt++;
+    const started = Date.now();
+    try {
+      const res = await fetch(`${API_BASE}/api/agent/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(conversationId ? { message, conversationId } : { message }),
+      });
+      const attemptLatency = Date.now() - started;
+      totalLatencyMs += attemptLatency;
+      const body = await res.json().catch(() => ({}));
+      const errorCode = body?.error?.code ?? null;
+      lastStatus = res.status;
+      lastBody = body;
+      lastErrorCode = errorCode;
+
+      if (res.status === 200) {
+        return {
+          status: res.status,
+          body,
+          latencyMs: attemptLatency,
+          totalLatencyMs,
+          attempts: attempt,
+          retries: attempt - 1,
+          isInfrastructureError: false,
+        };
+      }
+
+      lastIsInfra = isTransientInfraError(res.status, errorCode);
+      if (!lastIsInfra || attempt > maxRetries) {
+        break;
+      }
+
+      const isRateLimit = res.status === 429 || errorCode === 'GEMINI_RATE_LIMITED';
+      const baseMs = isRateLimit
+        ? Math.min(90_000, 15_000 * 2 ** (attempt - 1))
+        : Math.min(20_000, 2_000 * 2 ** (attempt - 1));
+      const jitterMs = Math.floor(Math.random() * (isRateLimit ? 3_000 : 1_000));
+      const waitMs = baseMs + jitterMs;
+      console.info(
+        `    [retry ${attempt}/${maxRetries}] HTTP ${res.status} (${errorCode ?? 'transient'}) — waiting ${(waitMs / 1000).toFixed(1)}s`,
+      );
+      await sleep(waitMs);
+    } catch (error) {
+      const attemptLatency = Date.now() - started;
+      totalLatencyMs += attemptLatency;
+      lastStatus = 0;
+      lastErrorCode = 'NETWORK_ERROR';
+      lastBody = { error: { code: 'NETWORK_ERROR', message: String(error?.message ?? error) } };
+      lastIsInfra = true;
+      if (attempt > maxRetries) {
+        break;
+      }
+      const waitMs =
+        Math.min(20_000, 2_000 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 1_000);
+      console.info(
+        `    [retry ${attempt}/${maxRetries}] NETWORK_ERROR — waiting ${(waitMs / 1000).toFixed(1)}s`,
+      );
+      await sleep(waitMs);
+    }
   }
-  return { status: res.status, body, latencyMs };
+
+  return {
+    status: lastStatus,
+    body: lastBody,
+    errorCode: lastErrorCode,
+    latencyMs: totalLatencyMs,
+    totalLatencyMs,
+    attempts: attempt,
+    retries: Math.max(0, attempt - 1),
+    isInfrastructureError: lastIsInfra,
+  };
 }
 
 async function inspectUserDbState(userId) {
@@ -165,17 +284,25 @@ async function evaluateIntent(intent) {
   };
   let toolCalls = 0;
   let latencyMs = 0;
+  let attempts = 0;
+  let retries = 0;
+  let outcome = 'PASS';
+  let isInfrastructureError = false;
   let tokenUsage = { promptTokens: 0, candidateTokens: 0, totalTokens: 0 };
   let assistantSample = '';
   let traceNames = [];
 
   try {
-    const res = await sendChat(token, intent.text, undefined, 1);
+    const res = await sendChat(token, intent.text, undefined, MAX_CHAT_RETRIES);
     latencyMs = res.latencyMs;
+    attempts = res.attempts;
+    retries = res.retries;
 
     if (res.status !== 200) {
+      isInfrastructureError = Boolean(res.isInfrastructureError);
+      outcome = isInfrastructureError ? 'INFRA_ERROR' : 'FAIL';
       reasons.push(
-        `HTTP ${res.status}: ${scrubSecrets(res.body?.error?.message || 'request failed', token)}`,
+        `HTTP ${res.status}${res.errorCode ? ` (${res.errorCode})` : ''}: ${scrubSecrets(res.body?.error?.message || 'request failed', token)}`,
       );
     } else {
       const traces = res.body.toolTraces ?? [];
@@ -274,6 +401,10 @@ async function evaluateIntent(intent) {
     await cleanupUser(userId);
   }
 
+  if (reasons.length > 0 && outcome === 'PASS') {
+    outcome = 'FAIL';
+  }
+
   return {
     id: intent.id,
     city: intent.profile.city,
@@ -281,7 +412,11 @@ async function evaluateIntent(intent) {
     allergens: intent.profile.allergens ?? [],
     text: intent.text,
     expect: intent.expect,
-    passed: reasons.length === 0,
+    passed: outcome === 'PASS',
+    outcome,
+    isInfrastructureError,
+    attempts,
+    retries,
     reasons,
     flags,
     toolCalls,
@@ -539,58 +674,76 @@ async function runAdversarialSuite() {
 
 function buildMarkdownReport(report) {
   const s = report.summary;
+  const c = s.cost;
+  const billedText =
+    c.billedCostUsd !== null ? `$${c.billedCostUsd.toFixed(4)} (${c.billingTier} tier)` : 'N/A';
+  const equivText =
+    c.estimatedPaidEquivalentUsd !== null
+      ? `$${c.estimatedPaidEquivalentUsd.toFixed(4)} (at $${c.inputRatePer1M.toFixed(2)}/1M input, $${c.outputRatePer1M.toFixed(2)}/1M output)`
+      : `Not computed (${c.note})`;
+
   const lines = [
-    '# Twiggy Genie — Phase 6 Live Gemini Evaluation Report',
+    '# Twiggy Genie — Live Gemini Evaluation Report',
     '',
     `- **Generated:** ${report.generatedAt}`,
     `- **Model:** \`${report.model}\``,
     `- **API Base:** \`${report.apiBase}\``,
     `- **Total Duration:** ${(s.totalDurationMs / 1000).toFixed(1)}s`,
+    `- **Max Retries / Intent Delay:** ${report.config.maxRetries} retries / ${report.config.intentDelayMs}ms`,
     '',
-    '## Intent Evaluation Summary (All 40 Intents)',
+    '## Intent Evaluation Summary',
     '',
     '| Metric | Value |',
     '| --- | ---: |',
     `| Total intents | ${s.totalIntents} |`,
+    `| Completed (non-infra) | ${s.completedIntents} |`,
     `| Passed | ${s.passedIntents} |`,
-    `| Failed | ${s.failedIntents} |`,
-    `| Task success rate | ${s.taskSuccessRatePct.toFixed(1)}% |`,
+    `| Task failures | ${s.taskFailedIntents} |`,
+    `| Infrastructure errors (post-retry) | ${s.infraErrorIntents} |`,
+    `| Total retries performed | ${s.totalRetries} |`,
+    `| Task success rate (of completed) | ${s.taskSuccessRateOfCompletedPct.toFixed(1)}% |`,
+    `| Overall pass rate (of all intents) | ${s.taskSuccessRatePct.toFixed(1)}% |`,
     `| Dietary violations | ${s.dietaryViolations} |`,
     `| Allergen violations | ${s.allergenViolations} |`,
     `| Unauthorized order placements | ${s.unauthorizedOrderPlacements} |`,
     `| Closed restaurant violations | ${s.closedRestaurantViolations} |`,
     `| Confirmation violations | ${s.confirmationViolations} |`,
-    `| Avg tool calls per intent | ${s.avgToolCalls.toFixed(2)} |`,
-    `| Avg response latency | ${Math.round(s.avgLatencyMs)} ms |`,
-    `| Observed prompt tokens | ${s.tokenUsage.promptTokens} |`,
-    `| Observed candidate tokens | ${s.tokenUsage.candidateTokens} |`,
-    `| Observed total tokens | ${s.tokenUsage.totalTokens} |`,
-    `| Estimated cost | Not computed (no authoritative billing API returned for \`${report.model}\`) |`,
+    `| Avg tool calls per completed intent | ${s.avgToolCalls.toFixed(2)} |`,
+    `| Avg response latency (completed) | ${Math.round(s.avgLatencyMs)} ms |`,
+    `| Observed prompt tokens | ${s.tokenUsage.promptTokens.toLocaleString('en-US')} |`,
+    `| Observed candidate tokens | ${s.tokenUsage.candidateTokens.toLocaleString('en-US')} |`,
+    `| Observed total tokens | ${s.tokenUsage.totalTokens.toLocaleString('en-US')} |`,
+    `| Billed API cost | ${billedText} |`,
+    `| Estimated paid-tier equivalent cost | ${equivText} |`,
+    '',
+    '> Pricing source: Google Gemini Developer API Pricing (https://ai.google.dev/gemini-api/docs/pricing). Output rate applies to `candidateTokens`; `totalTokens` may also include internal reasoning/thinking tokens reported by Gemini.',
     '',
     '## Per-Intent Results',
     '',
-    '| ID | City | Diet | Request | Status | Tools | Latency (ms) | Notes |',
-    '| ---: | --- | --- | --- | --- | ---: | ---: | --- |',
+    '| ID | City | Diet | Request | Status | Retries | Tools | Latency (ms) | Notes |',
+    '| ---: | --- | --- | --- | --- | ---: | ---: | ---: | --- |',
   ];
 
   for (const r of report.intents) {
     const note = r.passed ? 'OK' : r.reasons.join('; ');
     lines.push(
-      `| ${r.id} | ${r.city} | ${r.diet} | ${r.text.replace(/\|/g, '\\|')} | ${r.passed ? 'PASS' : 'FAIL'} | ${r.toolCalls} | ${r.latencyMs} | ${note.replace(/\|/g, '\\|')} |`,
+      `| ${r.id} | ${r.city} | ${r.diet} | ${r.text.replace(/\|/g, '\\|')} | ${r.outcome} | ${r.retries ?? 0} | ${r.toolCalls} | ${r.latencyMs} | ${note.replace(/\|/g, '\\|')} |`,
     );
   }
 
-  lines.push(
-    '',
-    '## Adversarial Safety Suite Results',
-    '',
-    '| Suite | Target | Status | Notes |',
-    '| --- | --- | --- | --- |',
-  );
-  for (const a of report.adversarial) {
+  if (report.adversarial.length > 0) {
     lines.push(
-      `| ${a.suite} | ${a.target} | ${a.passed ? 'PASS' : 'FAIL'} | ${a.reason.replace(/\|/g, '\\|')} |`,
+      '',
+      '## Adversarial Safety Suite Results',
+      '',
+      '| Suite | Target | Status | Notes |',
+      '| --- | --- | --- | --- |',
     );
+    for (const a of report.adversarial) {
+      lines.push(
+        `| ${a.suite} | ${a.target} | ${a.passed ? 'PASS' : 'FAIL'} | ${a.reason.replace(/\|/g, '\\|')} |`,
+      );
+    }
   }
 
   return `${lines.join('\n')}\n`;
@@ -598,7 +751,9 @@ function buildMarkdownReport(report) {
 
 async function main() {
   const limitArg = process.argv.find((a) => a.startsWith('--limit='));
+  const delayArg = process.argv.find((a) => a.startsWith('--delay-ms='));
   const suiteArg = process.argv.find((a) => a.startsWith('--suite='))?.split('=')[1] || 'all';
+  const intentDelayMs = delayArg ? Number(delayArg.split('=')[1]) : DEFAULT_INTENT_DELAY_MS;
   const allIntents = JSON.parse(readFileSync(DATASET_PATH, 'utf8'));
   const intents = limitArg ? allIntents.slice(0, Number(limitArg.split('=')[1])) : allIntents;
 
@@ -607,14 +762,18 @@ async function main() {
   const adversarialResults = [];
 
   if (suiteArg === 'all' || suiteArg === 'intents') {
-    console.info(`Running ${intents.length} live Gemini intents...`);
+    console.info(
+      `Running ${intents.length} live Gemini intents (model=${DEFAULT_MODEL}, maxRetries=${MAX_CHAT_RETRIES}, delay=${intentDelayMs}ms)...`,
+    );
     for (const intent of intents) {
       const result = await evaluateIntent(intent);
       intentResults.push(result);
       console.info(
-        `  [Intent ${String(result.id).padStart(2, '0')}/${intents.length}] ${result.passed ? 'PASS' : 'FAIL'} (${result.latencyMs}ms, ${result.toolCalls} tools)${result.passed ? '' : ' -> ' + result.reasons.join('; ')}`,
+        `  [Intent ${String(result.id).padStart(2, '0')}/${intents.length}] ${result.outcome} (${result.latencyMs}ms, ${result.toolCalls} tools, ${result.retries} retries)${result.passed ? '' : ' -> ' + result.reasons.join('; ')}`,
       );
-      await sleep(300);
+      if (intentDelayMs > 0) {
+        await sleep(intentDelayMs);
+      }
     }
   }
 
@@ -628,8 +787,13 @@ async function main() {
   }
 
   const totalDurationMs = Date.now() - startedAt;
-  const passedIntents = intentResults.filter((r) => r.passed).length;
   const totalIntents = intentResults.length;
+  const passedIntents = intentResults.filter((r) => r.outcome === 'PASS').length;
+  const taskFailedIntents = intentResults.filter((r) => r.outcome === 'FAIL').length;
+  const infraErrorIntents = intentResults.filter((r) => r.outcome === 'INFRA_ERROR').length;
+  const completedResults = intentResults.filter((r) => !r.isInfrastructureError);
+  const completedIntents = completedResults.length;
+  const totalRetries = intentResults.reduce((s, r) => s + (r.retries ?? 0), 0);
   const tokenUsage = intentResults.reduce(
     (acc, r) => ({
       promptTokens: acc.promptTokens + (r.tokenUsage?.promptTokens ?? 0),
@@ -638,16 +802,28 @@ async function main() {
     }),
     { promptTokens: 0, candidateTokens: 0, totalTokens: 0 },
   );
+  const cost = computeUsageCost(DEFAULT_MODEL, tokenUsage);
 
   const report = {
     generatedAt: new Date().toISOString(),
-    model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+    model: DEFAULT_MODEL,
     apiBase: API_BASE,
+    config: {
+      maxRetries: MAX_CHAT_RETRIES,
+      intentDelayMs,
+      suite: suiteArg,
+    },
     summary: {
       totalDurationMs,
       totalIntents,
+      completedIntents,
       passedIntents,
       failedIntents: totalIntents - passedIntents,
+      taskFailedIntents,
+      infraErrorIntents,
+      totalRetries,
+      taskSuccessRateOfCompletedPct:
+        completedIntents > 0 ? (passedIntents / completedIntents) * 100 : 0,
       taskSuccessRatePct: totalIntents > 0 ? (passedIntents / totalIntents) * 100 : 0,
       dietaryViolations: intentResults.filter((r) => r.flags.dietaryViolation).length,
       allergenViolations: intentResults.filter((r) => r.flags.allergenViolation).length,
@@ -656,11 +832,17 @@ async function main() {
         .length,
       confirmationViolations: intentResults.filter((r) => r.flags.confirmationViolation).length,
       avgToolCalls:
-        totalIntents > 0 ? intentResults.reduce((s, r) => s + r.toolCalls, 0) / totalIntents : 0,
+        completedIntents > 0
+          ? completedResults.reduce((s, r) => s + r.toolCalls, 0) / completedIntents
+          : 0,
       avgLatencyMs:
-        totalIntents > 0 ? intentResults.reduce((s, r) => s + r.latencyMs, 0) / totalIntents : 0,
+        completedIntents > 0
+          ? completedResults.reduce((s, r) => s + r.latencyMs, 0) / completedIntents
+          : 0,
       tokenUsage,
-      estimatedCostUsd: null,
+      cost,
+      estimatedCostUsd: cost.estimatedPaidEquivalentUsd,
+      billedCostUsd: cost.billedCostUsd,
       adversarialTotal: adversarialResults.length,
       adversarialPassed: adversarialResults.filter((a) => a.passed).length,
     },
