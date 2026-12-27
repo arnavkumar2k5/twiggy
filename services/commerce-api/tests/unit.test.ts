@@ -1,9 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { OrderStatus, PrismaClient } from '@twiggy/database';
 import {
+  agentChatBodySchema,
+  commerceApiEnvSchema,
+  DEFAULT_ORDER_SIMULATOR_STEP_MS,
+  mcpServerEnvSchema,
+  parseEnv,
+} from '@twiggy/shared';
+import {
+  buildOrderSimulationInfo,
   getNextLinearStatus,
   isOrderCancellable,
   isValidOrderTransition,
+  startOrderSimulatorSweeper,
   syncAllActiveSimulatedOrders,
   syncSimulatedOrderStatus,
 } from '../src/services/order-simulator.service.js';
@@ -397,5 +406,165 @@ describe('DB-backed elapsed-time order simulator (unit)', () => {
     expect(slept.outForDeliveryAt).toBeNull();
     expect(slept.deliveredAt).toBeNull();
     expect(mock.get('ord-cancelled').status).toBe('CANCELLED');
+  });
+
+  it('defaults ORDER_SIMULATOR_STEP_MS to 15000ms and allows 0 to disable explicitly', () => {
+    const baseEnv = {
+      DATABASE_URL: 'postgresql://user:pass@localhost:5432/db',
+      JWT_SECRET: '0123456789abcdef',
+    };
+    expect(DEFAULT_ORDER_SIMULATOR_STEP_MS).toBe(15_000);
+    expect(parseEnv(commerceApiEnvSchema, baseEnv).ORDER_SIMULATOR_STEP_MS).toBe(15_000);
+    expect(parseEnv(mcpServerEnvSchema, baseEnv).ORDER_SIMULATOR_STEP_MS).toBe(15_000);
+    expect(
+      parseEnv(commerceApiEnvSchema, { ...baseEnv, ORDER_SIMULATOR_STEP_MS: '0' })
+        .ORDER_SIMULATOR_STEP_MS,
+    ).toBe(0);
+  });
+
+  it('builds stage-accurate simulation metadata for active, terminal, cancelled, and disabled orders', () => {
+    const placedAt = new Date('2026-12-27T10:00:00.000Z');
+    const active = buildOrderSimulationInfo(
+      { status: 'ACCEPTED', placedAt, cancelledAt: null },
+      15_000,
+    );
+    expect(active).toEqual({
+      enabled: true,
+      stepIntervalMs: 15_000,
+      nextStatus: 'PREPARING',
+      nextStatusAt: new Date(placedAt.getTime() + 30_000).toISOString(),
+      estimatedDeliveryAt: new Date(placedAt.getTime() + 60_000).toISOString(),
+    });
+
+    expect(
+      buildOrderSimulationInfo({ status: 'DELIVERED', placedAt, cancelledAt: null }, 15_000),
+    ).toEqual({
+      enabled: true,
+      stepIntervalMs: 15_000,
+      nextStatus: null,
+      nextStatusAt: null,
+      estimatedDeliveryAt: null,
+    });
+
+    expect(
+      buildOrderSimulationInfo({ status: 'CANCELLED', placedAt, cancelledAt: placedAt }, 15_000),
+    ).toEqual({
+      enabled: true,
+      stepIntervalMs: 15_000,
+      nextStatus: null,
+      nextStatusAt: null,
+      estimatedDeliveryAt: null,
+    });
+
+    expect(buildOrderSimulationInfo({ status: 'PLACED', placedAt, cancelledAt: null }, 0)).toEqual({
+      enabled: false,
+      stepIntervalMs: 0,
+      nextStatus: null,
+      nextStatusAt: null,
+      estimatedDeliveryAt: null,
+    });
+  });
+
+  it('runs a single background sweeper that advances active orders, skips cancelled ones, and stops cleanly', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date('2026-12-27T10:00:00.000Z');
+      vi.setSystemTime(start);
+      const mock = createMockOrderPrisma([
+        {
+          id: 'ord-auto',
+          userId: 'u1',
+          status: 'PLACED',
+          placedAt: start,
+          acceptedAt: null,
+          preparingAt: null,
+          outForDeliveryAt: null,
+          deliveredAt: null,
+          cancelledAt: null,
+        },
+        {
+          id: 'ord-cancel',
+          userId: 'u1',
+          status: 'CANCELLED',
+          placedAt: start,
+          acceptedAt: null,
+          preparingAt: null,
+          outForDeliveryAt: null,
+          deliveredAt: null,
+          cancelledAt: new Date(start.getTime() + 1000),
+        },
+      ]);
+
+      const sweeper = startOrderSimulatorSweeper({
+        prisma: mock.prisma,
+        stepIntervalMs: 10_000,
+        pollIntervalMs: 5_000,
+      });
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(mock.get('ord-auto').status).toBe('ACCEPTED');
+      expect(mock.get('ord-cancel').status).toBe('CANCELLED');
+
+      // Duplicate sweep at same timestamp performs zero extra writes.
+      const attemptsAfterFirst = mock.attempts();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(mock.get('ord-auto').status).toBe('ACCEPTED');
+      expect(mock.attempts()).toBe(attemptsAfterFirst);
+
+      sweeper.stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mock.get('ord-auto').status).toBe('ACCEPTED');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prevents duplicate transitions when concurrent sync calls race on the same order', async () => {
+    const t0 = new Date('2026-12-27T10:00:00.000Z');
+    const mock = createMockOrderPrisma([
+      {
+        id: 'ord-race',
+        userId: 'u1',
+        status: 'PLACED',
+        placedAt: t0,
+        acceptedAt: null,
+        preparingAt: null,
+        outForDeliveryAt: null,
+        deliveredAt: null,
+        cancelledAt: null,
+      },
+    ]);
+
+    const now = new Date(t0.getTime() + 20_000);
+    const [r1, r2, r3] = await Promise.all([
+      syncSimulatedOrderStatus(mock.prisma, { orderId: 'ord-race', stepIntervalMs: 15_000, now }),
+      syncSimulatedOrderStatus(mock.prisma, { orderId: 'ord-race', stepIntervalMs: 15_000, now }),
+      syncSimulatedOrderStatus(mock.prisma, { orderId: 'ord-race', stepIntervalMs: 15_000, now }),
+    ]);
+
+    const changedCount = [r1, r2, r3].filter((r) => r.changed).length;
+    expect(changedCount).toBe(1);
+    expect(mock.get('ord-race').status).toBe('ACCEPTED');
+  });
+});
+
+describe('Agent chat preferredLanguage schema (unit)', () => {
+  it('accepts omitted preferredLanguage or en/hi/hinglish and rejects unsupported values', () => {
+    expect(agentChatBodySchema.safeParse({ message: 'Hello' }).success).toBe(true);
+    expect(
+      agentChatBodySchema.safeParse({ message: 'Hello', preferredLanguage: 'en' }).success,
+    ).toBe(true);
+    expect(
+      agentChatBodySchema.safeParse({ message: 'नमस्ते', preferredLanguage: 'hi' }).success,
+    ).toBe(true);
+    expect(
+      agentChatBodySchema.safeParse({
+        message: 'Mujhe pizza chahiye',
+        preferredLanguage: 'hinglish',
+      }).success,
+    ).toBe(true);
+    expect(
+      agentChatBodySchema.safeParse({ message: 'Bonjour', preferredLanguage: 'fr' }).success,
+    ).toBe(false);
   });
 });

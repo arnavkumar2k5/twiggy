@@ -60,7 +60,7 @@ services:
       - key: MCP_SERVER_URL
         sync: false
       - key: AGENT_MAX_ITERATIONS
-        value: '8'
+        value: '12'
       - key: ENABLE_EVAL_ENDPOINT
         value: 'false'
       - key: CORS_ALLOWED_ORIGINS

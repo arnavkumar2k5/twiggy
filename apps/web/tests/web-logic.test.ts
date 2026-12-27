@@ -551,4 +551,88 @@ describe('Order delivery ETA countdown & terminal state display', () => {
     expect(display.remainingMinutes).toBeNull();
     expect(display.estimatedTotalMinutes).toBe(35);
   });
+
+  it('uses simulated delivery schedule when simulation is enabled without showing a misleading fixed ETA', () => {
+    const simDeliveryAt = new Date(baseMs + 60_000).toISOString();
+    const simBase = {
+      enabled: true,
+      stepIntervalMs: 15_000,
+      nextStatus: 'PREPARING' as const,
+      nextStatusAt: new Date(baseMs + 30_000).toISOString(),
+      estimatedDeliveryAt: simDeliveryAt,
+    };
+
+    const atAccepted = getOrderDeliveryDisplay(
+      {
+        status: 'ACCEPTED',
+        estimatedMinutes: 35,
+        simulation: simBase,
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs + 15_000,
+    );
+    expect(atAccepted.isSimulated).toBe(true);
+    expect(atAccepted.label).toBe('Simulated delivery: ~45s remaining');
+    expect(atAccepted.estimatedTotalMinutes).toBe(35);
+
+    const atOut = getOrderDeliveryDisplay(
+      {
+        status: 'OUT_FOR_DELIVERY',
+        estimatedMinutes: 35,
+        simulation: { ...simBase, nextStatus: 'DELIVERED' },
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs + 45_000,
+    );
+    expect(atOut.label).toBe('Simulated delivery: ~15s remaining');
+
+    const atZero = getOrderDeliveryDisplay(
+      {
+        status: 'OUT_FOR_DELIVERY',
+        estimatedMinutes: 35,
+        simulation: { ...simBase, nextStatus: 'DELIVERED' },
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs + 65_000,
+    );
+    expect(atZero.remainingMinutes).toBe(0);
+    expect(atZero.label).toBe('Arriving shortly (simulated delivery)');
+
+    // Multi-minute simulated step interval displays rounded minutes.
+    const longSim = getOrderDeliveryDisplay(
+      {
+        status: 'PLACED',
+        estimatedMinutes: 35,
+        simulation: {
+          enabled: true,
+          stepIntervalMs: 60_000,
+          nextStatus: 'ACCEPTED',
+          nextStatusAt: new Date(baseMs + 60_000).toISOString(),
+          estimatedDeliveryAt: new Date(baseMs + 240_000).toISOString(),
+        },
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs + 100_000,
+    );
+    expect(longSim.label).toBe('Simulated delivery: ~3 min remaining');
+
+    // Disabled simulation falls back to original route ETA display.
+    const disabled = getOrderDeliveryDisplay(
+      {
+        status: 'PLACED',
+        estimatedMinutes: 35,
+        simulation: {
+          enabled: false,
+          stepIntervalMs: 0,
+          nextStatus: null,
+          nextStatusAt: null,
+          estimatedDeliveryAt: null,
+        },
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs,
+    );
+    expect(disabled.isSimulated).toBeUndefined();
+    expect(disabled.label).toBe('Estimated delivery: ~35 min');
+  });
 });

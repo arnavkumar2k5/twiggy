@@ -179,10 +179,13 @@ export const orderAdvanceBodySchema = z
 // Agent Chat & Conversations (Phase 4)
 // -----------------------------------------------------------------------------
 
+export const responseLanguageSchema = z.enum(['en', 'hi', 'hinglish']);
+
 export const agentChatBodySchema = z
   .object({
     message: z.string().trim().min(1, 'Message cannot be empty').max(2000),
     conversationId: z.string().trim().min(1).max(100).optional(),
+    preferredLanguage: responseLanguageSchema.optional(),
   })
   .strict();
 

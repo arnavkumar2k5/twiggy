@@ -2,6 +2,7 @@ import type { Content, Part } from '@google/genai';
 import { RESTAURANT_ID_PATTERN } from '@twiggy/shared';
 import type { ConversationStore } from './conversation-store.js';
 import type { GeminiGenerator } from './gemini-client.js';
+import { resolveConversationLanguage, type ConversationLanguage } from './language.js';
 import { buildGenieSystemInstruction } from './prompt.js';
 import {
   isExplicitHighValueConfirmation,
@@ -34,6 +35,7 @@ export interface RunGenieAgentOptions {
   gemini: GeminiGenerator;
   mcpClient: McpClientAdapter;
   conversationStore: ConversationStore;
+  preferredLanguage?: ConversationLanguage;
   secretsToMask?: readonly string[];
   onEvent?: (event: AgentStreamEvent) => void;
   signal?: AbortSignal;
@@ -131,6 +133,12 @@ export async function runGenieAgent(options: RunGenieAgentOptions): Promise<Agen
     const functionDeclarations = mapMcpToolsToGeminiDeclarations(discoveredTools);
 
     const contents = historyToContents(conversation.messages, options.message);
+    const responseLanguage = resolveConversationLanguage(
+      conversation.messages,
+      options.message,
+      options.preferredLanguage,
+    );
+    const languageLocked = Boolean(options.preferredLanguage);
     let iterations = 0;
 
     while (iterations < options.maxIterations) {
@@ -142,6 +150,8 @@ export async function runGenieAgent(options: RunGenieAgentOptions): Promise<Agen
         options.userProfile,
         pending,
         options.highValueThresholdInr,
+        responseLanguage,
+        languageLocked,
       );
 
       let streamedText = '';
@@ -174,7 +184,13 @@ export async function runGenieAgent(options: RunGenieAgentOptions): Promise<Agen
       if (response.functionCalls.length === 0) {
         finalMessage = sanitizeText(response.text.trim(), secretsToMask);
         if (!finalMessage) {
-          finalMessage = streamedText.trim() || 'How can I help with your food order?';
+          finalMessage =
+            streamedText.trim() ||
+            (responseLanguage === 'hi'
+              ? 'मैं आपके फ़ूड ऑर्डर में कैसे मदद कर सकता हूँ?'
+              : responseLanguage === 'hinglish'
+                ? 'Main aapke food order mein kaise help karoon?'
+                : 'How can I help with your food order?');
           if (options.onEvent && streamedText.length === 0) {
             emit({ type: 'text_delta', delta: finalMessage });
           }

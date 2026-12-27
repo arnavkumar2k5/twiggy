@@ -1,4 +1,5 @@
 import express, { type Express } from 'express';
+import { createGeminiTranscriber, type SpeechTranscriber } from '@twiggy/agent';
 import { prisma as defaultPrisma } from '@twiggy/database';
 import { DEFAULT_CONFIG_VALUES, type CommerceApiConfig } from './config.js';
 import { ApiError, errorHandler } from './errors.js';
@@ -9,6 +10,7 @@ import { createAuthRouter } from './routes/auth.routes.js';
 import { createCartRouter } from './routes/cart.routes.js';
 import { createOrderRouter } from './routes/order.routes.js';
 import { createRestaurantRouter } from './routes/restaurant.routes.js';
+import { createTranscribeRouter } from './routes/transcribe.routes.js';
 
 export interface CreateAppOptions extends Partial<CommerceApiConfig> {
   jwtSecret: string;
@@ -17,6 +19,7 @@ export interface CreateAppOptions extends Partial<CommerceApiConfig> {
   enableEvalEndpoint?: boolean;
   rateLimitWindowMs?: number;
   rateLimitMaxRequests?: number;
+  transcriberFactory?: () => SpeechTranscriber;
 }
 
 export function createApp(overrides: CreateAppOptions): Express {
@@ -99,6 +102,18 @@ export function createApp(overrides: CreateAppOptions): Express {
           highValueThresholdInr: config.highValueThresholdInr,
           ...overrides.agent,
         },
+        requireAuth,
+      ),
+    );
+    const { geminiApiKey, geminiModel } = overrides.agent;
+    app.use(
+      createTranscribeRouter(
+        overrides.transcriberFactory ??
+          (() =>
+            createGeminiTranscriber(
+              geminiApiKey ?? '',
+              process.env.GEMINI_TRANSCRIBE_MODEL || geminiModel,
+            )),
         requireAuth,
       ),
     );

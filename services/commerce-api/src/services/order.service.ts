@@ -4,7 +4,11 @@ import { computeCartSnapshotHash, generateConfirmationToken, hashToken } from '.
 import { assertDishAllowedForProfile } from '../utils/dietary.js';
 import { calculateDeliveryEta } from '../utils/eta.js';
 import { computeOrderTotals } from '../utils/pricing.js';
-import { isOrderCancellable, syncSimulatedOrderStatus } from './order-simulator.service.js';
+import {
+  buildOrderSimulationInfo,
+  isOrderCancellable,
+  syncSimulatedOrderStatus,
+} from './order-simulator.service.js';
 
 export interface OrderServiceDeps {
   prisma: PrismaClient;
@@ -26,49 +30,52 @@ export interface OrderPlaceInput {
   specialInstructions?: string;
 }
 
-export function formatOrderResponse(order: {
-  id: string;
-  userId: string;
-  restaurantId: string;
-  cartId: string | null;
-  status: string;
-  deliveryAddress: string;
-  deliveryLat: number | null;
-  deliveryLng: number | null;
-  subtotalInr: number;
-  deliveryFeeInr: number;
-  totalInr: number;
-  estimatedMinutes: number | null;
-  specialInstructions: string | null;
-  cancellationReason: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-  placedAt: Date | null;
-  acceptedAt: Date | null;
-  confirmedAt: Date | null;
-  preparingAt: Date | null;
-  outForDeliveryAt: Date | null;
-  deliveredAt: Date | null;
-  cancelledAt: Date | null;
-  restaurant?: {
+export function formatOrderResponse(
+  order: {
     id: string;
-    name: string;
-    city: string;
-    cuisine: string;
-    openHours: string;
-    isOpen: boolean;
-    rating: number;
-  } | null;
-  items?: {
-    id: string;
-    dishId: string;
-    dishName: string;
-    vegType: string;
-    quantity: number;
-    unitPriceInr: number;
-    lineTotalInr: number;
-  }[];
-}) {
+    userId: string;
+    restaurantId: string;
+    cartId: string | null;
+    status: string;
+    deliveryAddress: string;
+    deliveryLat: number | null;
+    deliveryLng: number | null;
+    subtotalInr: number;
+    deliveryFeeInr: number;
+    totalInr: number;
+    estimatedMinutes: number | null;
+    specialInstructions: string | null;
+    cancellationReason: string | null;
+    createdAt: Date;
+    updatedAt: Date;
+    placedAt: Date | null;
+    acceptedAt: Date | null;
+    confirmedAt: Date | null;
+    preparingAt: Date | null;
+    outForDeliveryAt: Date | null;
+    deliveredAt: Date | null;
+    cancelledAt: Date | null;
+    restaurant?: {
+      id: string;
+      name: string;
+      city: string;
+      cuisine: string;
+      openHours: string;
+      isOpen: boolean;
+      rating: number;
+    } | null;
+    items?: {
+      id: string;
+      dishId: string;
+      dishName: string;
+      vegType: string;
+      quantity: number;
+      unitPriceInr: number;
+      lineTotalInr: number;
+    }[];
+  },
+  simulatorStepMs?: number,
+) {
   return {
     id: order.id,
     userId: order.userId,
@@ -95,6 +102,9 @@ export function formatOrderResponse(order: {
       deliveredAt: order.deliveredAt,
       cancelledAt: order.cancelledAt,
     },
+    ...(simulatorStepMs !== undefined
+      ? { simulation: buildOrderSimulationInfo(order, simulatorStepMs) }
+      : {}),
     ...(order.restaurant
       ? {
           restaurant: {
@@ -513,10 +523,10 @@ export async function placeOrder(deps: OrderServiceDeps, userId: string, input: 
   });
 
   // Simulated progression is persisted deterministically from `placedAt` when
-  // `ORDER_SIMULATOR_STEP_MS > 0` (via `syncSimulatedOrderStatus` on read/cancel/startup),
-  // avoiding fragile in-memory timers that are lost on restarts or Render sleep.
+  // `ORDER_SIMULATOR_STEP_MS > 0` (via `syncSimulatedOrderStatus` on read/cancel/startup/sweeper),
+  // avoiding fragile in-memory per-order timers that are lost on restarts or Render sleep.
   // When `ORDER_SIMULATOR_STEP_MS === 0`, automatic simulation is disabled.
-  return formatOrderResponse(placedOrder);
+  return formatOrderResponse(placedOrder, deps.simulatorStepMs);
 }
 
 export async function listOrders(
@@ -575,7 +585,7 @@ export async function listOrders(
   }
 
   return {
-    items: orders.map(formatOrderResponse),
+    items: orders.map((order) => formatOrderResponse(order, simulatorStepMs)),
     pagination: {
       page: query.page,
       limit: query.limit,
@@ -611,7 +621,7 @@ export async function getOrderById(
     throw new ApiError(404, 'ORDER_NOT_FOUND', 'Order was not found.');
   }
 
-  return formatOrderResponse(order);
+  return formatOrderResponse(order, simulatorStepMs);
 }
 
 export async function cancelOrder(
@@ -677,5 +687,5 @@ export async function cancelOrder(
     include: { restaurant: true, items: true },
   });
 
-  return formatOrderResponse(fresh);
+  return formatOrderResponse(fresh, simulatorStepMs);
 }

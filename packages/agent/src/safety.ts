@@ -1,14 +1,14 @@
 const NEGATION_OR_HESITATION_PATTERN =
-  /\b(no|not|don'?t|do\s+not|never|maybe|later|wait|hold\s+on|let\s+me\s+think|not\s+sure|cancel|stop|skip|yet|but|what\s+is|show\s+me|check|looks\s+good|sounds\s+good|hmm|perhaps|might)\b/i;
+  /\b(no|not|don'?t|do\s+not|never|maybe|later|wait|hold\s+on|let\s+me\s+think|not\s+sure|cancel|stop|skip|yet|but|what\s+is|show\s+me|check|looks\s+good|sounds\s+good|hmm|perhaps|might|nahi|nahin|nhi|mat|abhi|baad\s+mein|ruko|ruk|dekhte|soch|sochne|shayad|lekin|magar|par\s+(?:abhi|mat|nahi|nahin|baad)|rehne\s+do|hata\s+do|hatado|dikhao|batao|kitna|kitne|kitni|lag\s+raha|lag\s+rahi|lag\s+rahe|kya|karna\s+hai|karein|karoon)\b|(?:नहीं|नही|मत|अभी|बाद\s+में|रुको|रुक|देखते|सोचने|सोच|शायद|लेकिन|मगर|पर\s+(?:अभी|मत|नहीं|नही|बाद)|रहने\s+दो|हटा\s+दो|हटादो|कैंसिल|दिखाओ|बताओ|कितना|कितने|कितनी|लग\s+रहा|लग\s+रही|लग\s+रहे|क्या|करना\s+है|करें|करूँ|करूं)/i;
 
 const EXPLICIT_CONFIRMATION_PATTERN =
-  /\b(yes|yeah|yep|confirm|confirmed|place\s+(?:the|my)?\s*order|go\s+ahead(?:\s+and\s+(?:order|place|confirm))?|proceed(?:\s+with\s+(?:the|my)?\s*order)?|order\s+(?:it|now)|buy\s+it|submit\s+(?:the|my)?\s*order)\b/i;
+  /\b(yes|yeah|yep|confirm|confirmed|place\s+(?:the|my)?\s*order|go\s+ahead(?:\s+and\s+(?:order|place|confirm))?|proceed(?:\s+with\s+(?:the|my)?\s*order)?|order\s+(?:it|now)|buy\s+it|submit\s+(?:the|my)?\s*order|haan|haanji|hanji|pakka|bilkul|order\s+(?:place|confirm)\s+kar\s*(?:do|dena|dijiye)|order\s+kar\s*(?:do|dena|dijiye)|confirm\s+kar\s*(?:do|dena|dijiye)|mangwa\s*(?:do|lo|dijiye)|aage\s+badho)\b|(?<![\u0900-\u097F])(?:हाँ|हां|हाँजी|हांजी|पक्का|बिलकुल|बिल्कुल)(?![\u0900-\u097F])|ऑर्डर\s+(?:प्लेस|कन्फर्म|कनफर्म|कॅन्फर्म)\s+कर\s*(?:दो|देना|दीजिए)|ऑर्डर\s+कर\s*(?:दो|देना|दीजिए)|(?:कन्फर्म|कनफर्म)\s+कर\s*(?:दो|देना|दीजिए)|मंगवा\s*(?:दो|लो|दीजिए)|आगे\s+बढ़ो/i;
 
 const STRONG_CONFIRM_ACTION_PATTERN =
-  /\b(confirm|confirmed|place\s+(?:the|my)?\s*order|go\s+ahead\s+and\s+(?:order|place|confirm)|proceed\s+with\s+(?:the|my)?\s*order|yes[,!\s]+(?:place|confirm|order|go\s+ahead|proceed)|order\s+(?:it|now)|submit\s+(?:the|my)?\s*order)\b/i;
+  /\b(confirm|confirmed|place\s+(?:the|my)?\s*order|go\s+ahead\s+and\s+(?:order|place|confirm)|proceed\s+with\s+(?:the|my)?\s*order|yes[,!\s]+(?:place|confirm|order|go\s+ahead|proceed)|order\s+(?:it|now)|submit\s+(?:the|my)?\s*order|order\s+(?:place|confirm)\s+kar\s*(?:do|dena|dijiye)|order\s+kar\s*(?:do|dena|dijiye)|confirm\s+kar\s*(?:do|dena|dijiye)|mangwa\s*(?:do|lo|dijiye)|(?:haan|haanji|hanji|pakka|bilkul)[,!\s]+(?:order\s+)?(?:place|confirm|kar\s*do|mangwa|aage\s+badho))\b|ऑर्डर\s+(?:प्लेस|कन्फर्म|कनफर्म|कॅन्फर्म)\s+कर\s*(?:दो|देना|दीजिए)|ऑर्डर\s+कर\s*(?:दो|देना|दीजिए)|(?:कन्फर्म|कनफर्म)\s+कर\s*(?:दो|देना|दीजिए)|मंगवा\s*(?:दो|लो|दीजिए)|(?:हाँ|हां|हाँजी|हांजी|पक्का|बिलकुल|बिल्कुल)[,!\s]+(?:ऑर्डर\s+)?(?:प्लेस|कन्फर्म|कनफर्म|कर\s*दो|मंगवा|आगे\s+बढ़ो)/i;
 
 const HIGH_VALUE_REFERENCE_PATTERN =
-  /\b(yes|confirm|approved?|accept|agree|understand|high[\s-]?value|above|over|₹|rs\.?|inr|2,?000|total|amount|place\s+(?:the|my)?\s*order|go\s+ahead|proceed)\b/i;
+  /\b(yes|confirm|approved?|accept|agree|understand|high[\s-]?value|above|over|₹|rs\.?|inr|2,?000|total|amount|place\s+(?:the|my)?\s*order|go\s+ahead|proceed|haan|haanji|hanji|pakka|bilkul|wala|rupay|rupaye|zyada|jyada|upar|uppar|order|mangwa|kar\s*(?:do|dena|dijiye))\b|(?:हाँ|हां|हाँजी|हांजी|पक्का|बिलकुल|बिल्कुल|वाला|रुपये|रुपए|ज़्यादा|ज्यादा|ऊपर|ऑर्डर|कन्फर्म|कनफर्म|मंगवा|कर\s*(?:दो|देना|दीजिए))/i;
 
 const CURRENCY_PREFIX_PATTERN = /(?:₹|\brs\.?|\binr)\s*$/i;
 const LABELED_LAT_PATTERN = /\b(?:lat|latitude)\s*[:=]?\s*(-?\d{1,2}(?:\.\d+)?)\b/i;

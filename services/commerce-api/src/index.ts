@@ -6,7 +6,10 @@ import { prisma } from '@twiggy/database';
 import { commerceApiEnvSchema, parseEnv } from '@twiggy/shared';
 import { createApp } from './app.js';
 import { parseCsvOrigins } from './middleware/security.js';
-import { syncAllActiveSimulatedOrders } from './services/order-simulator.service.js';
+import {
+  startOrderSimulatorSweeper,
+  syncAllActiveSimulatedOrders,
+} from './services/order-simulator.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -37,6 +40,14 @@ const app = createApp({
   },
 });
 
+const simulatorSweeper = startOrderSimulatorSweeper({
+  prisma,
+  stepIntervalMs: env.ORDER_SIMULATOR_STEP_MS,
+  onError: (error) => {
+    console.error('order-simulator background sweep failed:', error);
+  },
+});
+
 const server = app.listen(listenPort, '0.0.0.0', () => {
   console.info(
     `commerce-api listening on http://0.0.0.0:${listenPort} (orderSimulator=${
@@ -59,6 +70,7 @@ const server = app.listen(listenPort, '0.0.0.0', () => {
 });
 
 const shutdown = () => {
+  simulatorSweeper.stop();
   server.close(() => {
     void prisma.$disconnect().finally(() => process.exit(0));
   });

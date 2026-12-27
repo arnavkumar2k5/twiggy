@@ -2,6 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { runGenieAgent } from '../src/agent.js';
 import type { ConversationStore, LoadedConversation } from '../src/conversation-store.js';
 import { createGeminiGenerator, type GeminiGenerator } from '../src/gemini-client.js';
+import {
+  detectMessageLanguage,
+  hasDevanagariScript,
+  resolveConversationLanguage,
+} from '../src/language.js';
 import { connectToTwiggyMcp } from '../src/mcp-client.js';
 import { buildGenieSystemInstruction } from '../src/prompt.js';
 import {
@@ -1060,5 +1065,678 @@ describe('Restaurant ID handling & tool recovery (deterministic unit)', () => {
     ]);
     expect(result.toolTraces[0]?.errorCode).toBe('INVALID_RESTAURANT_ID');
     expect(result.toolTraces[0]?.resultSummary).toContain('R001-R120');
+  });
+});
+
+describe('Hinglish language support & safety guardrails (deterministic unit)', () => {
+  it('detects Hinglish, mixed-language, English, neutral follow-ups, and explicit switches accurately', () => {
+    expect(detectMessageLanguage('Mujhe pizza order karna hai')).toBe('hinglish');
+    expect(detectMessageLanguage('Koi achha restaurant dikhao')).toBe('hinglish');
+    expect(detectMessageLanguage('Isme cheese mat dalna')).toBe('hinglish');
+    expect(detectMessageLanguage('Budget 500 ke andar rakhna')).toBe('hinglish');
+    expect(detectMessageLanguage('Order cancel kar do')).toBe('hinglish');
+    expect(detectMessageLanguage('Haan, order preview dikhao')).toBe('hinglish');
+
+    expect(detectMessageLanguage('Find vegetarian restaurants in Delhi')).toBe('en');
+    expect(detectMessageLanguage('No peanuts please')).toBe('en');
+    expect(detectMessageLanguage('Show me my cart')).toBe('en');
+    expect(detectMessageLanguage('Yes, place the order')).toBe('en');
+    expect(detectMessageLanguage('I want to order pizza with no cheese under 500')).toBe('en');
+    expect(detectMessageLanguage('Show me the main course')).toBe('en');
+    expect(detectMessageLanguage('Can I order naan?')).toBe('en');
+    expect(detectMessageLanguage('Please check if R013 is open')).toBe('en');
+    expect(detectMessageLanguage('Hi')).toBeNull();
+
+    // Common alternate Hinglish spellings & mixed-language requests.
+    expect(detectMessageLanguage('Menu dikha de')).toBe('hinglish');
+    expect(detectMessageLanguage('1 butter naan add krdo')).toBe('hinglish');
+    expect(detectMessageLanguage('Cart mein 2 add kar de')).toBe('hinglish');
+    expect(detectMessageLanguage('Han, confirm kar do')).toBe('hinglish');
+
+    // Language-neutral turns inherit prior conversation language.
+    expect(detectMessageLanguage('ok')).toBeNull();
+    expect(detectMessageLanguage('R001')).toBeNull();
+    expect(detectMessageLanguage('D0001')).toBeNull();
+    expect(detectMessageLanguage('2')).toBeNull();
+
+    // Explicit switch directives override immediately (including negated source language).
+    expect(detectMessageLanguage('Switch to English please')).toBe('en');
+    expect(detectMessageLanguage("Don't reply in Hinglish, switch to English")).toBe('en');
+    expect(detectMessageLanguage('Hinglish mein nahi, English mein baat karo')).toBe('en');
+    expect(detectMessageLanguage('Hinglish mein baat karo')).toBe('hinglish');
+    expect(detectMessageLanguage("Don't reply in English, reply in Hinglish")).toBe('hinglish');
+
+    expect(
+      resolveConversationLanguage(
+        [{ role: 'user', content: 'Koi achha restaurant dikhao' }],
+        'R001',
+      ),
+    ).toBe('hinglish');
+    expect(
+      resolveConversationLanguage(
+        [{ role: 'user', content: 'Koi achha restaurant dikhao' }],
+        'D0001',
+      ),
+    ).toBe('hinglish');
+    expect(
+      resolveConversationLanguage(
+        [{ role: 'user', content: 'Koi achha restaurant dikhao' }],
+        'Show my cart please',
+      ),
+    ).toBe('en');
+    // Previous assistant messages must never override user's active language.
+    expect(
+      resolveConversationLanguage(
+        [
+          { role: 'user', content: 'Find vegetarian restaurants in Delhi' },
+          { role: 'assistant', content: 'Yeh raha achha restaurant hai aapke liye.' },
+        ],
+        'ok',
+      ),
+    ).toBe('en');
+  });
+
+  it('enforces explicit confirmation and high-value guardrails on Hinglish phrases', () => {
+    expect(isExplicitOrderConfirmation('Haan, order place kar do')).toBe(true);
+    expect(isExplicitOrderConfirmation('Order confirm kar do')).toBe(true);
+    expect(isExplicitOrderConfirmation('Haan, mangwa do')).toBe(true);
+    expect(isExplicitOrderConfirmation('Haan')).toBe(true);
+
+    expect(isExplicitOrderConfirmation('Achha lag raha hai')).toBe(false);
+    expect(isExplicitOrderConfirmation('theek hai, dekhte hain')).toBe(false);
+    expect(isExplicitOrderConfirmation('Dekhte hain')).toBe(false);
+    expect(isExplicitOrderConfirmation('Sochne do')).toBe(false);
+    expect(isExplicitOrderConfirmation('Nahi, order mat karo')).toBe(false);
+    expect(isExplicitOrderConfirmation('Haan, par abhi mat order karna')).toBe(false);
+    expect(isExplicitOrderConfirmation('Haan, par abhi order mat karna')).toBe(false);
+    expect(isExplicitOrderConfirmation('Order place karna hai kya?')).toBe(false);
+    expect(isExplicitOrderConfirmation('Order place karna hai kya')).toBe(false);
+    expect(isExplicitOrderConfirmation('Order confirm kar do kya')).toBe(false);
+    expect(isExplicitOrderConfirmation('Total kitna hai?')).toBe(false);
+    expect(isExplicitOrderConfirmation('Order cancel kar do')).toBe(false);
+    expect(isExplicitOrderConfirmation('Cart dikhao')).toBe(false);
+    expect(isExplicitOrderConfirmation('Bilkul nahi')).toBe(false);
+
+    expect(isExplicitHighValueConfirmation('Haan, order confirm kar do', false, 2401)).toBe(false);
+    expect(
+      isExplicitHighValueConfirmation('Haan, ₹2401 wala order confirm kar do', true, 2401),
+    ).toBe(true);
+    expect(isExplicitHighValueConfirmation('Achha lag raha hai', true, 2401)).toBe(false);
+  });
+
+  it('embeds Hinglish Roman-script instructions while keeping tool schemas/args untouched', () => {
+    const empty: PendingConfirmationState = {
+      confirmationId: null,
+      totalInr: null,
+      requiresHighValue: false,
+      highValueWarned: false,
+      expiresAt: null,
+    };
+    const hinglishPrompt = buildGenieSystemInstruction(SAMPLE_PROFILE, empty, 2000, 'hinglish');
+    expect(hinglishPrompt).toContain('ACTIVE: HINGLISH');
+    expect(hinglishPrompt).toContain('Roman script (NO Devanagari script');
+    expect(hinglishPrompt).toContain('NEVER translate structured tool arguments');
+    expect(hinglishPrompt).toContain('Isme cheese mat dalna');
+
+    const englishPrompt = buildGenieSystemInstruction(SAMPLE_PROFILE, empty, 2000, 'en');
+    expect(englishPrompt).toContain('ACTIVE: ENGLISH');
+  });
+
+  it('handles Hinglish search, menu, add_to_cart, quantity update, allergen/dietary safety, budget, preview, confirmation, and cancel', async () => {
+    const store = createInMemoryStore();
+    const capturedInstructions: string[] = [];
+    const capturedCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const toolsWithCancel: McpToolDescriptor[] = [
+      ...SAMPLE_TOOLS,
+      {
+        name: 'cancel_order',
+        description: 'Cancel order',
+        inputSchema: {
+          type: 'object',
+          properties: { orderId: { type: 'string' }, reason: { type: 'string' } },
+          required: ['orderId'],
+        },
+      },
+    ];
+
+    const mcp: McpClientAdapter = {
+      listTools: vi.fn(async () => toolsWithCancel),
+      callTool: vi.fn(async (name, args) => {
+        capturedCalls.push({ name, args: { ...args } });
+        if (name === 'search_restaurants') {
+          return {
+            isError: false,
+            text: 'Found 1 restaurant: R001 Chaat Hub 1',
+            structuredContent: {
+              items: [{ id: 'R001', name: 'Chaat Hub 1', isOpen: true }],
+              pagination: { total: 1 },
+            },
+          };
+        }
+        if (name === 'get_menu') {
+          return {
+            isError: false,
+            text: 'Menu loaded',
+            structuredContent: {
+              restaurant: { id: 'R001', name: 'Chaat Hub 1', isOpen: true },
+              items: [{ id: 'D0001', name: 'Paneer Tikka', price: 240 }],
+            },
+          };
+        }
+        if (name === 'add_to_cart') {
+          if (args.dishId === 'D0099') {
+            return {
+              isError: true,
+              text: '[ALLERGEN_CONFLICT] Contains peanut.',
+              structuredContent: {
+                error: { code: 'ALLERGEN_CONFLICT', message: 'Contains peanut.' },
+              },
+            };
+          }
+          return {
+            isError: false,
+            text: 'Added',
+            structuredContent: { itemCount: Number(args.quantity ?? 1), totalInr: 270 },
+          };
+        }
+        if (name === 'preview_order') {
+          return {
+            isError: false,
+            text: 'preview',
+            structuredContent: {
+              confirmationId: 'hinglish-conf-secret-12345',
+              pricing: { totalInr: 270 },
+              eta: { estimatedMinutes: 30 },
+              requiresExtraConfirmation: false,
+              expiresAt: new Date(Date.now() + 300_000).toISOString(),
+            },
+          };
+        }
+        if (name === 'place_order') {
+          expect(args.confirmationId).toBe('hinglish-conf-secret-12345');
+          return {
+            isError: false,
+            text: 'placed',
+            structuredContent: { id: 'ord-hinglish-1', status: 'PLACED', totalInr: 270 },
+          };
+        }
+        if (name === 'cancel_order') {
+          return {
+            isError: false,
+            text: 'cancelled',
+            structuredContent: { id: 'ord-hinglish-1', status: 'CANCELLED', totalInr: 270 },
+          };
+        }
+        return { isError: false, text: 'ok', structuredContent: {} };
+      }),
+      close: vi.fn(async () => undefined),
+    };
+
+    const makeGemini = (
+      steps: Array<{
+        text?: string;
+        functionCalls?: Array<{ name: string; args: Record<string, unknown> }>;
+      }>,
+    ): GeminiGenerator => {
+      let idx = 0;
+      return {
+        async generate(req) {
+          capturedInstructions.push(req.systemInstruction);
+          const step = steps[idx++] ?? { text: 'Theek hai.' };
+          return {
+            text: step.text ?? '',
+            functionCalls: step.functionCalls ?? [],
+            modelContent: null,
+          };
+        },
+      };
+    };
+
+    // Turn 1: Hinglish restaurant search + budget + cheese/allergen note
+    const t1 = await runGenieAgent({
+      message: 'Koi achha restaurant dikhao, budget 500 ke andar rakhna aur cheese mat dalna',
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'search_restaurants', args: { city: 'Delhi', diet: 'veg' } }] },
+        { text: 'Delhi mein **Chaat Hub 1** (R001) achha option hai.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(capturedInstructions[0]).toContain('ACTIVE: HINGLISH');
+    expect(capturedCalls[0]).toEqual({
+      name: 'search_restaurants',
+      args: { city: 'Delhi', diet: 'veg' },
+    });
+
+    // Turn 2: Neutral ID follows previous Hinglish turn -> stays Hinglish + exact get_menu
+    const t2 = await runGenieAgent({
+      message: 'R001',
+      conversationId: t1.conversationId,
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'get_menu', args: { restaurantId: 'R001' } }] },
+        { text: 'Yeh raha Chaat Hub 1 (R001) ka menu: Paneer Tikka (D0001) — ₹240.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(capturedInstructions.at(-1)).toContain('ACTIVE: HINGLISH');
+    expect(t2.toolTraces[0]?.status).toBe('success');
+
+    // Turn 3: Hinglish add + allergen rejection check + quantity update
+    const t3 = await runGenieAgent({
+      message: 'Moongfali allergy hai, sirf 1 Paneer Tikka add kar do aur baad mein qty 2 kar dena',
+      conversationId: t1.conversationId,
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'add_to_cart', args: { dishId: 'D0099', quantity: 1 } }] },
+        { functionCalls: [{ name: 'add_to_cart', args: { dishId: 'D0001', quantity: 1 } }] },
+        { text: 'D0099 mein peanut hai toh maine add nahi kiya. Safe Paneer Tikka add kar diya!' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(t3.toolTraces[0]?.errorCode).toBe('ALLERGEN_CONFLICT');
+    expect(t3.toolTraces[1]?.status).toBe('success');
+
+    // Turn 4: Preview in Hinglish + hesitant reply MUST block place_order
+    const t4 = await runGenieAgent({
+      message: 'Preview dikhao',
+      conversationId: t1.conversationId,
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'preview_order', args: {} }] },
+        { text: 'Total ₹270 hai. Kya main order place kar doon?' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(t4.pendingConfirmation?.totalInr).toBe(270);
+
+    const t5 = await runGenieAgent({
+      message: 'Achha lag raha hai',
+      conversationId: t1.conversationId,
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'place_order', args: { confirmationId: 'guess' } }] },
+        { text: 'Order place karne ke liye "Haan, order place kar do" bolein.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(t5.toolTraces[0]?.errorCode).toBe('CONFIRMATION_REQUIRED');
+
+    // Turn 5: Explicit Hinglish confirmation succeeds with bound ID
+    const t6 = await runGenieAgent({
+      message: 'Haan, order place kar do',
+      conversationId: t1.conversationId,
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'place_order', args: { confirmationId: 'guess' } }] },
+        { text: 'Aapka order ord-hinglish-1 place ho gaya hai!' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(t6.toolTraces[0]?.status).toBe('success');
+    expect(t6.pendingConfirmation).toBeNull();
+
+    // Turn 6: Hinglish cancellation
+    const t7 = await runGenieAgent({
+      message: 'Order cancel kar do',
+      conversationId: t1.conversationId,
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'cancel_order', args: { orderId: 'ord-hinglish-1' } }] },
+        { text: 'Order ord-hinglish-1 cancel ho gaya hai.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(t7.toolTraces[0]?.status).toBe('success');
+    expect(t7.toolTraces[0]?.toolName).toBe('cancel_order');
+
+    // Turn 7: Switch back to English and verify context + English instruction
+    const t8 = await runGenieAgent({
+      message: 'Switch to English please, what is the status of my order?',
+      conversationId: t1.conversationId,
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([{ text: 'Your order ord-hinglish-1 has been cancelled.' }]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(capturedInstructions.at(-1)).toContain('ACTIVE: ENGLISH');
+    expect(t8.message).toContain('cancelled');
+  });
+});
+
+describe('Three-mode voice language support (EN / HI Devanagari / HINGLISH)', () => {
+  it('detects Devanagari Hindi, explicit Hindi switches, and preserves EN/Hinglish precedence', () => {
+    expect(detectMessageLanguage('मुझे पिज़्ज़ा ऑर्डर करना है')).toBe('hi');
+    expect(detectMessageLanguage('कृपया मेरा कार्ट दिखाओ')).toBe('hi');
+    expect(detectMessageLanguage('Switch to Hindi please')).toBe('hi');
+    expect(detectMessageLanguage('हिंदी में बात करो')).toBe('hi');
+    expect(detectMessageLanguage('Hindi mein baat karo')).toBe('hi');
+    expect(detectMessageLanguage('Hindi mein nahi, English mein baat karo')).toBe('en');
+    expect(detectMessageLanguage('Switch to Hinglish please')).toBe('hinglish');
+    expect(detectMessageLanguage('Roman Hindi please')).toBe('hinglish');
+
+    // Explicit preferredLanguage strictly overrides auto-detection AND prior assistant messages.
+    const mixedHistory = [
+      { role: 'user' as const, content: 'Mujhe pizza chahiye' },
+      { role: 'assistant' as const, content: 'मैंने आपके लिए रेस्टोरेंट ढूँढ लिए हैं।' },
+    ];
+    expect(resolveConversationLanguage(mixedHistory, 'Mujhe pizza chahiye', 'en')).toBe('en');
+    expect(resolveConversationLanguage(mixedHistory, 'Find restaurants', 'hi')).toBe('hi');
+    expect(resolveConversationLanguage(mixedHistory, 'मुझे पिज़्ज़ा चाहिए', 'hinglish')).toBe(
+      'hinglish',
+    );
+    // Without preferredLanguage, normal typed messages keep automatic detection.
+    expect(resolveConversationLanguage(mixedHistory, 'Show my cart')).toBe('en');
+    expect(resolveConversationLanguage(mixedHistory, 'Koi achha restaurant dikhao')).toBe(
+      'hinglish',
+    );
+    expect(resolveConversationLanguage(mixedHistory, 'मुझे मेन्यू दिखाओ')).toBe('hi');
+  });
+
+  it('enforces explicit confirmation and high-value guardrails on Devanagari Hindi inputs', () => {
+    expect(isExplicitOrderConfirmation('हाँ, ऑर्डर प्लेस कर दो')).toBe(true);
+    expect(isExplicitOrderConfirmation('ऑर्डर कन्फर्म कर दो')).toBe(true);
+    expect(isExplicitOrderConfirmation('हाँ, मंगवा दो')).toBe(true);
+    expect(isExplicitOrderConfirmation('हाँ')).toBe(true);
+
+    expect(isExplicitOrderConfirmation('अच्छा लग रहा है')).toBe(false);
+    expect(isExplicitOrderConfirmation('देखते हैं')).toBe(false);
+    expect(isExplicitOrderConfirmation('सोचने दो')).toBe(false);
+    expect(isExplicitOrderConfirmation('नहीं, ऑर्डर मत करो')).toBe(false);
+    expect(isExplicitOrderConfirmation('हाँ, पर अभी मत ऑर्डर करना')).toBe(false);
+    expect(isExplicitOrderConfirmation('ऑर्डर प्लेस करना है क्या')).toBe(false);
+    expect(isExplicitOrderConfirmation('ऑर्डर प्लेस करना है क्या?')).toBe(false);
+    expect(isExplicitOrderConfirmation('ऑर्डर कैंसिल कर दो')).toBe(false);
+    expect(isExplicitOrderConfirmation('टोटल कितना है?')).toBe(false);
+    expect(isExplicitOrderConfirmation('कार्ट दिखाओ')).toBe(false);
+
+    expect(isExplicitHighValueConfirmation('हाँ, ऑर्डर कन्फर्म कर दो', false, 2401)).toBe(false);
+    expect(isExplicitHighValueConfirmation('हाँ, ₹2401 वाला ऑर्डर कन्फर्म कर दो', true, 2401)).toBe(
+      true,
+    );
+    expect(isExplicitHighValueConfirmation('अच्छा लग रहा है', true, 2401)).toBe(false);
+  });
+
+  it('builds distinct EN (locked), HI (Devanagari), and HINGLISH (Roman) system instructions', () => {
+    const empty: PendingConfirmationState = {
+      confirmationId: null,
+      totalInr: null,
+      requiresHighValue: false,
+      highValueWarned: false,
+      expiresAt: null,
+    };
+
+    const enLocked = buildGenieSystemInstruction(SAMPLE_PROFILE, empty, 2000, 'en', true);
+    expect(enLocked).toContain('ACTIVE: ENGLISH');
+    expect(enLocked).toContain('Do NOT switch away from English');
+
+    const hiPrompt = buildGenieSystemInstruction(SAMPLE_PROFILE, empty, 2000, 'hi', true);
+    expect(hiPrompt).toContain('ACTIVE: HINDI - DEVANAGARI');
+    expect(hiPrompt).toContain('Devanagari script');
+    expect(hiPrompt).toContain('NEVER translate structured tool arguments');
+    expect(hiPrompt).toContain('exact restaurant names, exact dish names');
+    expect(hiPrompt).toContain(
+      'Do NOT let previous assistant messages in another language override',
+    );
+
+    const hinglishPrompt = buildGenieSystemInstruction(
+      SAMPLE_PROFILE,
+      empty,
+      2000,
+      'hinglish',
+      true,
+    );
+    expect(hinglishPrompt).toContain('ACTIVE: HINGLISH');
+    expect(hinglishPrompt).toContain('Roman script (NO Devanagari script');
+    expect(hinglishPrompt).toContain(
+      'Do NOT let previous assistant messages in English or Devanagari Hindi override',
+    );
+  });
+
+  it('switches cleanly across EN -> HI -> HINGLISH -> EN while keeping context and confirmation safety', async () => {
+    const store = createInMemoryStore();
+    const capturedInstructions: string[] = [];
+    let placeCalls = 0;
+
+    const mcp = createMockMcp(async (name, args) => {
+      if (name === 'search_restaurants') {
+        return {
+          isError: false,
+          text: 'Found R001 Chaat Hub 1',
+          structuredContent: {
+            items: [{ id: 'R001', name: 'Chaat Hub 1', isOpen: true }],
+            pagination: { total: 1 },
+          },
+        };
+      }
+      if (name === 'preview_order') {
+        return {
+          isError: false,
+          text: 'preview',
+          structuredContent: {
+            confirmationId: 'tri-lang-conf-999',
+            pricing: { totalInr: 320 },
+            eta: { estimatedMinutes: 28 },
+            requiresExtraConfirmation: false,
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+          },
+        };
+      }
+      if (name === 'place_order') {
+        placeCalls++;
+        expect(args.confirmationId).toBe('tri-lang-conf-999');
+        return {
+          isError: false,
+          text: 'placed',
+          structuredContent: { id: 'ord-tri-1', status: 'PLACED', totalInr: 320 },
+        };
+      }
+      return { isError: false, text: 'ok', structuredContent: {} };
+    });
+
+    const makeGemini = (
+      steps: Array<{
+        text?: string;
+        functionCalls?: Array<{ name: string; args: Record<string, unknown> }>;
+      }>,
+    ): GeminiGenerator => {
+      let idx = 0;
+      return {
+        async generate(req) {
+          capturedInstructions.push(req.systemInstruction);
+          const step = steps[idx++] ?? { text: 'ok' };
+          return {
+            text: step.text ?? '',
+            functionCalls: step.functionCalls ?? [],
+            modelContent: null,
+          };
+        },
+      };
+    };
+
+    // Turn 1: EN mode locked
+    const t1 = await runGenieAgent({
+      message: 'Find vegetarian restaurants in Delhi',
+      preferredLanguage: 'en',
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'search_restaurants', args: { city: 'Delhi', diet: 'veg' } }] },
+        { text: 'I found **Chaat Hub 1** (R001) in Delhi.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(capturedInstructions.at(-1)).toContain('ACTIVE: ENGLISH');
+    expect(capturedInstructions.at(-1)).toContain('Do NOT switch away from English');
+
+    // Turn 2: Switch to HI (Devanagari) — takes effect immediately, even for a short neutral/English turn
+    const t2 = await runGenieAgent({
+      message: 'Preview order',
+      conversationId: t1.conversationId,
+      preferredLanguage: 'hi',
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'preview_order', args: {} }] },
+        { text: 'Chaat Hub 1 (R001) का कुल ऑर्डर ₹320 है। क्या मैं ऑर्डर प्लेस कर दूँ?' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(capturedInstructions.at(-1)).toContain('ACTIVE: HINDI - DEVANAGARI');
+    expect(t2.pendingConfirmation?.totalInr).toBe(320);
+
+    // Turn 3: Hesitation in Devanagari MUST NOT place order in HI mode
+    const t3 = await runGenieAgent({
+      message: 'अच्छा लग रहा है',
+      conversationId: t1.conversationId,
+      preferredLanguage: 'hi',
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'place_order', args: { confirmationId: 'bad' } }] },
+        { text: 'ऑर्डर प्लेस करने के लिए "हाँ, ऑर्डर प्लेस कर दो" कहें।' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(placeCalls).toBe(0);
+    expect(t3.toolTraces[0]?.errorCode).toBe('CONFIRMATION_REQUIRED');
+
+    // Turn 4: Switch to HINGLISH (Roman) — overrides prior Devanagari assistant turn & confirms explicitly
+    const t4 = await runGenieAgent({
+      message: 'Haan, order place kar do',
+      conversationId: t1.conversationId,
+      preferredLanguage: 'hinglish',
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([
+        { functionCalls: [{ name: 'place_order', args: { confirmationId: 'guess' } }] },
+        { text: 'Aapka order ord-tri-1 place ho gaya hai! Status: PLACED.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(capturedInstructions.at(-1)).toContain('ACTIVE: HINGLISH');
+    expect(capturedInstructions.at(-1)).toContain('Roman script (NO Devanagari script');
+    expect(placeCalls).toBe(1);
+    expect(t4.toolTraces[0]?.status).toBe('success');
+
+    // Turn 5: Switch back to EN — prior Hinglish/Hindi messages do not override EN
+    const t5 = await runGenieAgent({
+      message: 'ok',
+      conversationId: t1.conversationId,
+      preferredLanguage: 'en',
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: makeGemini([{ text: 'Your order ord-tri-1 is PLACED.' }]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(capturedInstructions.at(-1)).toContain('ACTIVE: ENGLISH');
+    expect(t5.message).toContain('PLACED');
+  });
+
+  it('recognizes expanded Hinglish voice/typed phrases, Roman switches, and avoids English false positives', () => {
+    expect(detectMessageLanguage('Delhi mein veg restaurant dhoondo')).toBe('hinglish');
+    expect(detectMessageLanguage('R001 ka menu kholo')).toBe('hinglish');
+    expect(detectMessageLanguage('Pizza mangao aur total bata')).toBe('hinglish');
+    expect(detectMessageLanguage('Pyaaz nahi chahiye, koi aur dish bataiye')).toBe('hinglish');
+    expect(detectMessageLanguage('Devanagari nahi, Roman script mein reply karo')).toBe('hinglish');
+    expect(detectMessageLanguage("Don't reply in Hindi, use Roman script")).toBe('hinglish');
+
+    // Pure English food requests containing Indian dish names stay English.
+    expect(detectMessageLanguage('Find me masala dosa and chai')).toBe('en');
+    expect(detectMessageLanguage('Add two roti please')).toBe('en');
+    expect(detectMessageLanguage('Remove the first item')).toBe('en');
+    expect(detectMessageLanguage('Cancel my order')).toBe('en');
+
+    expect(hasDevanagariScript('मैंने ऑर्डर कर दिया')).toBe(true);
+    expect(hasDevanagariScript('Maine order kar diya')).toBe(false);
+  });
+
+  it('reinforces Roman-script Hinglish rules and recency check without affecting EN or HI modes', () => {
+    const empty: PendingConfirmationState = {
+      confirmationId: null,
+      totalInr: null,
+      requiresHighValue: false,
+      highValueWarned: false,
+      expiresAt: null,
+    };
+
+    const hinglishPrompt = buildGenieSystemInstruction(
+      SAMPLE_PROFILE,
+      empty,
+      2000,
+      'hinglish',
+      true,
+    );
+    expect(hinglishPrompt).toContain('NO Devanagari script');
+    expect(hinglishPrompt).toContain('NO pure English replies');
+    expect(hinglishPrompt).toContain('NO pure/formal Sanskritized Hindi');
+    expect(hinglishPrompt).toContain('VOICE TRANSCRIPT TOLERANCE');
+    expect(hinglishPrompt).toContain('FINAL LANGUAGE CHECK (ACTIVE: HINGLISH)');
+    expect(hinglishPrompt).toContain('Example replies:');
+
+    const enPrompt = buildGenieSystemInstruction(SAMPLE_PROFILE, empty, 2000, 'en', true);
+    expect(enPrompt).not.toContain('FINAL LANGUAGE CHECK (ACTIVE: HINGLISH)');
+
+    const hiPrompt = buildGenieSystemInstruction(SAMPLE_PROFILE, empty, 2000, 'hi', true);
+    expect(hiPrompt).not.toContain('FINAL LANGUAGE CHECK (ACTIVE: HINGLISH)');
   });
 });

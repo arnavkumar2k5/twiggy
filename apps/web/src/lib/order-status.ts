@@ -1,4 +1,4 @@
-import type { OrderStatus } from './types';
+import type { OrderSimulationInfo, OrderStatus } from './types';
 
 export const ORDER_LIFECYCLE_STEPS: ReadonlyArray<{
   status: OrderStatus;
@@ -59,6 +59,7 @@ export interface OrderDeliveryDisplay {
   remainingMinutes: number | null;
   estimatedTotalMinutes: number | null;
   completedAtIso: string | null;
+  isSimulated?: boolean;
 }
 
 /**
@@ -84,6 +85,7 @@ export function getOrderDeliveryDisplay(
   order: {
     status: OrderStatus;
     estimatedMinutes: number | null;
+    simulation?: OrderSimulationInfo;
     timestamps: {
       createdAt: string;
       placedAt?: string | null;
@@ -122,6 +124,43 @@ export function getOrderDeliveryDisplay(
       estimatedTotalMinutes: estimatedTotal,
       completedAtIso,
     };
+  }
+
+  if (order.simulation?.enabled && order.simulation.estimatedDeliveryAt) {
+    const simDeliveryMs = Date.parse(order.simulation.estimatedDeliveryAt);
+    if (!Number.isNaN(simDeliveryMs)) {
+      const remainingMs = Math.max(0, simDeliveryMs - nowMs);
+      const remainingMinutes = remainingMs === 0 ? 0 : Math.ceil(remainingMs / 60_000);
+      if (remainingMs === 0) {
+        return {
+          kind: 'countdown',
+          label: 'Arriving shortly (simulated delivery)',
+          remainingMinutes: 0,
+          estimatedTotalMinutes: estimatedTotal,
+          completedAtIso: null,
+          isSimulated: true,
+        };
+      }
+      if (remainingMs < 60_000) {
+        const remainingSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+        return {
+          kind: 'countdown',
+          label: `Simulated delivery: ~${remainingSeconds}s remaining`,
+          remainingMinutes,
+          estimatedTotalMinutes: estimatedTotal,
+          completedAtIso: null,
+          isSimulated: true,
+        };
+      }
+      return {
+        kind: 'countdown',
+        label: `Simulated delivery: ~${remainingMinutes} min remaining`,
+        remainingMinutes,
+        estimatedTotalMinutes: estimatedTotal,
+        completedAtIso: null,
+        isSimulated: true,
+      };
+    }
   }
 
   if (estimatedTotal === null) {

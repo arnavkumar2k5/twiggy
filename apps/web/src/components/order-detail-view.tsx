@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, CheckCircle2, Clock, Loader2, RefreshCw, XCircle } from 'lucide-react';
 import {
@@ -13,8 +13,9 @@ import {
 import type { OrderData } from '@/lib/types';
 import { OrderStepper } from './order-stepper';
 
-const POLL_INTERVAL_MS = 5000;
+const POLL_INTERVAL_MS = 4000;
 const COUNTDOWN_TICK_MS = 60_000;
+const SIMULATED_COUNTDOWN_TICK_MS = 1000;
 
 export function OrderDetailView({ orderId }: { orderId: string }) {
   const [order, setOrder] = useState<OrderData | null>(null);
@@ -22,11 +23,15 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const requestSeqRef = useRef(0);
 
   const fetchOrder = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     try {
       const res = await fetch(`/api/orders/${orderId}`, { cache: 'no-store' });
       const data = (await res.json()) as OrderData & { error?: { message: string } };
+      // Discard stale responses if a newer poll or cancellation completed meanwhile.
+      if (seq !== requestSeqRef.current) return;
       if (!res.ok) {
         setError(data.error?.message ?? 'Could not load order.');
         return;
@@ -35,9 +40,12 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
       setNowMs(Date.now());
       setError(null);
     } catch {
+      if (seq !== requestSeqRef.current) return;
       setError('Could not load order.');
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [orderId]);
 
@@ -45,28 +53,30 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
     void fetchOrder();
   }, [fetchOrder]);
 
-  // Poll strictly while the order is active; stop automatically at DELIVERED / CANCELLED.
+  // Poll strictly while the order is active and simulation is enabled; stop at DELIVERED / CANCELLED.
   const orderStatus = order?.status;
+  const simulationEnabled = order?.simulation?.enabled;
   useEffect(() => {
-    if (!orderStatus || isTerminalOrderStatus(orderStatus)) {
+    if (!orderStatus || isTerminalOrderStatus(orderStatus) || simulationEnabled === false) {
       return;
     }
     const timer = setInterval(() => {
       void fetchOrder();
     }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [orderStatus, fetchOrder]);
+  }, [orderStatus, simulationEnabled, fetchOrder]);
 
-  // Tick remaining ETA countdown every minute while the order is active.
+  // Tick remaining ETA countdown smoothly (1s in simulated mode, 60s otherwise) while active.
   useEffect(() => {
     if (!orderStatus || isTerminalOrderStatus(orderStatus)) {
       return;
     }
+    const tickMs = simulationEnabled ? SIMULATED_COUNTDOWN_TICK_MS : COUNTDOWN_TICK_MS;
     const countdownTimer = setInterval(() => {
       setNowMs(Date.now());
-    }, COUNTDOWN_TICK_MS);
+    }, tickMs);
     return () => clearInterval(countdownTimer);
-  }, [orderStatus]);
+  }, [orderStatus, simulationEnabled]);
 
   const deliveryDisplay = order ? getOrderDeliveryDisplay(order, nowMs) : null;
 
@@ -74,6 +84,8 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
     if (!order) return;
     setCancelling(true);
     setError(null);
+    // Invalidate any in-flight poll so it cannot overwrite the cancelled state.
+    requestSeqRef.current++;
     try {
       const res = await fetch(`/api/orders/${order.id}/cancel`, {
         method: 'POST',
@@ -104,12 +116,18 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
             All orders
           </Link>
-          {order && !isTerminalOrderStatus(order.status) && (
-            <span className="inline-flex items-center gap-1.5 text-[11px] text-muted">
-              <RefreshCw className="h-3 w-3 animate-spin text-brand" aria-hidden="true" />
-              Auto-updating status
-            </span>
-          )}
+          {order &&
+            !isTerminalOrderStatus(order.status) &&
+            (order.simulation?.enabled === false ? (
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-muted">
+                Manual status mode
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-muted">
+                <RefreshCw className="h-3 w-3 animate-spin text-brand" aria-hidden="true" />
+                Auto-updating status
+              </span>
+            ))}
         </div>
 
         {error && (

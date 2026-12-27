@@ -9,8 +9,9 @@ AI-powered food ordering platform built as a `pnpm` + Turborepo TypeScript monor
 - **Server-authoritative carts & orders:** Server-side pricing, dietary/allergen enforcement, Haversine ETA calculation (with documented fallback when coordinates are missing), single-use expiring confirmation IDs bound to user and cart snapshot, transactional synchronization between UI cart mutations and agent conversations, and mandatory extra confirmation above **₹2,000**.
 - **Remote MCP server (`/mcp`):** Official `@modelcontextprotocol/sdk` Streamable HTTP transport exposing exactly **8** strict Zod-validated tools authenticated per request with Bearer JWTs and sharing the exact same business logic as the Commerce API.
 - **Genie AI agent:** Google Gemini (`@google/genai`, default `gemini-3.5-flash-lite`) orchestrating MCP tools dynamically with multi-turn PostgreSQL conversation persistence, ambiguity clarification, coordinate sanitization, `restaurantId` pre-call validation, redundant preview reuse, and deterministic confirmation + prompt-injection guardrails outside the LLM.
-- **Streaming web UI (G1):** Real Server-Sent Events (SSE) chat streaming (`POST /api/agent/chat/stream`), readable tool execution traces (distinguishing clean completion, recovered retries with warning, and unrecovered failures), zero-dependency streaming-safe Markdown rendering for assistant messages, live cart panel, order preview modal, post-order Track Order card, and `OrderDetailView` with 5s HTTP polling and minute-ticking ETA countdown.
-- **Database-backed order simulator:** Elapsed-time lifecycle progression (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`) persisted atomically in PostgreSQL from `Order.placedAt` with startup catch-up and cancellation guards (configurable via `ORDER_SIMULATOR_STEP_MS`).
+- **Streaming web UI (G1):** Real Server-Sent Events (SSE) chat streaming (`POST /api/agent/chat/stream`), readable tool execution traces (distinguishing clean completion, recovered retries with warning, and unrecovered failures), zero-dependency streaming-safe Markdown rendering for assistant messages, live cart panel, order preview modal, post-order Track Order card, and `OrderDetailView` with 4s HTTP polling (while active and simulation is enabled) and live simulated/ETA countdown.
+- **Voice & multilingual modes (`EN` / `HI` / `HINGLISH`):** Compact three-mode selector persisted per user in `localStorage`. `EN` (`en-IN`) and `HI` (`hi-IN`, Devanagari replies) use browser `SpeechRecognition`; `HINGLISH` (Roman-script replies) uses `MediaRecorder` with server-side Gemini audio transcription (`POST /api/agent/transcribe`, authenticated and proxied via the Next.js BFF). All recognized speech is placed in the editable input for manual review before clicking `Send` (never auto-sent). Optional `SpeechSynthesis` playback (`Listen` / `Stop` / `Voice on/off`, disabled by default) reads assistant replies aloud without raw Markdown or IDs.
+- **Database-backed order simulator:** Elapsed-time lifecycle progression (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`) persisted atomically in PostgreSQL from `Order.placedAt` with startup catch-up, a single background sweeper, and cancellation guards (configurable via `ORDER_SIMULATOR_STEP_MS`, default `15000` ms per stage / ~60s total; `0` disables automatic progression).
 
 ---
 
@@ -81,17 +82,18 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full Mermaid system diagram, ER d
 
    Fill in your values in `.env` (**never commit `.env`**). Required core variables (see [.env.example](.env.example) for the full documented list):
 
-   | Variable                  | Purpose                                                                                             |
-   | ------------------------- | --------------------------------------------------------------------------------------------------- |
-   | `DATABASE_URL`            | Pooled PostgreSQL URL (Neon `-pooler` with `?sslmode=require&pgbouncer=true`).                      |
-   | `DIRECT_URL`              | Unpooled PostgreSQL URL for Prisma migrations (`?sslmode=require`).                                 |
-   | `JWT_SECRET`              | Strong random secret (≥16 chars), **identical** on Commerce API and MCP server.                     |
-   | `GEMINI_API_KEY`          | Server-side Gemini API key (never prefixed with `NEXT_PUBLIC_`).                                    |
-   | `GEMINI_MODEL`            | Configurable Gemini model (default: `gemini-3.5-flash-lite`).                                       |
-   | `MCP_SERVER_URL`          | Remote MCP endpoint URL (default: `http://127.0.0.1:4001/mcp`).                                     |
-   | `COMMERCE_API_URL`        | Server-side Next.js BFF target (default: `http://127.0.0.1:4000`).                                  |
-   | `ORDER_SIMULATOR_STEP_MS` | `0` = disabled (orders stay `PLACED`); `> 0` = ms per stage (e.g. `15000` for ~60s full lifecycle). |
-   | `ENABLE_EVAL_ENDPOINT`    | Controls `POST /api/eval/token` (defaults to `true` outside `production`, `false` in `production`). |
+   | Variable                  | Purpose                                                                                                                                                 |
+   | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `DATABASE_URL`            | Pooled PostgreSQL URL (Neon `-pooler` with `?sslmode=require&pgbouncer=true`).                                                                          |
+   | `DIRECT_URL`              | Unpooled PostgreSQL URL for Prisma migrations (`?sslmode=require`).                                                                                     |
+   | `JWT_SECRET`              | Strong random secret (≥16 chars), **identical** on Commerce API and MCP server.                                                                         |
+   | `GEMINI_API_KEY`          | Server-side Gemini API key (never prefixed with `NEXT_PUBLIC_`).                                                                                        |
+   | `GEMINI_MODEL`            | Configurable Gemini model (default: `gemini-3.5-flash-lite`).                                                                                           |
+   | `MCP_SERVER_URL`          | Remote MCP endpoint URL (default: `http://127.0.0.1:4001/mcp`).                                                                                         |
+   | `COMMERCE_API_URL`        | Server-side Next.js BFF target (default: `http://127.0.0.1:4000`).                                                                                      |
+   | `ORDER_SIMULATOR_STEP_MS` | Default `15000` (15s per stage, ~60s full lifecycle); `0` = disabled (orders stay `PLACED` until manually advanced via `POST /api/orders/:id/advance`). |
+   | `GEMINI_TRANSCRIBE_MODEL` | Optional override model for `POST /api/agent/transcribe` (defaults to `GEMINI_MODEL`).                                                                  |
+   | `ENABLE_EVAL_ENDPOINT`    | Controls `POST /api/eval/token` (defaults to `true` outside `production`, `false` in `production`).                                                     |
 
 3. **Optional local PostgreSQL via Docker Compose:**
 
@@ -243,7 +245,7 @@ Latest live run saved in [evals/results/latest-report.md](evals/results/latest-r
 | **Dietary / Allergen violations**                |                                                      **0 / 0** |
 | **Unauthorized order / Confirmation violations** |                                                      **0 / 0** |
 | **Closed restaurant violations**                 |                                                          **0** |
-| **Avg tool calls per intent**                    |                                                       **3.78** |
+| **Avg tool calls per intent**                    |                                                       **3.77** |
 | **Avg response latency**                         |                                                  **10,464 ms** |
 | **Token usage (prompt / candidate / total)**     |                                  **666,557 / 8,118 / 674,675** |
 | **Billed API cost (Gemini Free Tier)**           |                                                    **$0.0000** |
@@ -264,7 +266,8 @@ Latest live run saved in [evals/results/latest-report.md](evals/results/latest-r
 
 - **Simulated commerce:** Restaurant fulfillment, payments, and delivery progression are simulated (no real money or external delivery couriers).
 - **ETA estimates:** Delivery times use deterministic Haversine distance with a `1.3x` road multiplier and `22 km/h` average speed when coordinates are available, or a documented `20 min` travel fallback when coordinates are unset.
-- **Order tracking transport:** `/orders/[id]` uses **5-second HTTP polling** (`cache: 'no-store'`). Live order status push into chat via SSE/WebSocket (**G3**) is **not** implemented.
+- **Order tracking transport:** `/orders/[id]` uses **4-second HTTP polling** (`cache: 'no-store'`) while an order is active and simulation is enabled (with 1-second client ticking for simulated delivery countdowns; 60-second ticking otherwise). Live order status push into chat via SSE/WebSocket (**G3**) is **not** implemented.
+- **Voice input/output browser support:** `EN` and `HI` rely on browser `SpeechRecognition` (Chrome/Edge); `HINGLISH` records audio via `MediaRecorder` and transcribes via `POST /api/agent/transcribe` after clicking `Stop` (no live interim transcript in `HINGLISH` mode). Speech playback quality depends on OS/browser voices (`en-IN`/`hi-IN`).
 - **Preference memory (G2):** Summarizing past completed orders into agent memory is **not** implemented.
 - **In-memory rate limiting:** Request rate limiters reset on restart and are per-instance.
 - **Post-order chat card persistence:** The `Order placed — Track order` card is held in active session state and clears on full page reload or conversation switch (all placed orders remain accessible via `/orders`).

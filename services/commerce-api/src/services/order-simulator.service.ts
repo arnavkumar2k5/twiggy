@@ -126,6 +126,72 @@ export interface SyncSimulatedOrderResult {
   status: OrderStatus | null;
 }
 
+export interface OrderSimulationInfo {
+  enabled: boolean;
+  stepIntervalMs: number;
+  nextStatus: OrderStatus | null;
+  nextStatusAt: string | null;
+  estimatedDeliveryAt: string | null;
+}
+
+/**
+ * Derives the persisted simulated delivery schedule for an order response so the
+ * frontend can show a stage-accurate countdown instead of a misleading fixed route ETA.
+ */
+export function buildOrderSimulationInfo(
+  order: {
+    status: OrderStatus | string;
+    placedAt: Date | null;
+    cancelledAt: Date | null;
+  },
+  stepIntervalMs: number,
+): OrderSimulationInfo {
+  if (stepIntervalMs <= 0) {
+    return {
+      enabled: false,
+      stepIntervalMs: 0,
+      nextStatus: null,
+      nextStatusAt: null,
+      estimatedDeliveryAt: null,
+    };
+  }
+
+  const currentIdx = (ORDER_LIFECYCLE_STATUSES as readonly string[]).indexOf(order.status);
+  const isTerminal =
+    order.status === 'DELIVERED' ||
+    order.status === 'CANCELLED' ||
+    order.cancelledAt !== null ||
+    currentIdx === -1 ||
+    currentIdx >= ORDER_LIFECYCLE_STATUSES.length - 1;
+
+  if (isTerminal || !order.placedAt) {
+    return {
+      enabled: true,
+      stepIntervalMs,
+      nextStatus: null,
+      nextStatusAt: null,
+      estimatedDeliveryAt: null,
+    };
+  }
+
+  const nextStatus = ORDER_LIFECYCLE_STATUSES[currentIdx + 1] ?? null;
+  const nextStatusAt = nextStatus
+    ? new Date(order.placedAt.getTime() + (currentIdx + 1) * stepIntervalMs).toISOString()
+    : null;
+  const totalSteps = ORDER_LIFECYCLE_STATUSES.length - 1;
+  const estimatedDeliveryAt = new Date(
+    order.placedAt.getTime() + totalSteps * stepIntervalMs,
+  ).toISOString();
+
+  return {
+    enabled: true,
+    stepIntervalMs,
+    nextStatus,
+    nextStatusAt,
+    estimatedDeliveryAt,
+  };
+}
+
 const ACTIVE_SIMULATION_STATUSES: readonly OrderStatus[] = [
   'PLACED',
   'ACCEPTED',
@@ -272,6 +338,51 @@ export async function syncAllActiveSimulatedOrders(
   }
 
   return { checked: activeOrders.length, advanced };
+}
+
+/**
+ * Runs a single process-wide background sweeper that persists due order status
+ * transitions in PostgreSQL even when no client is actively polling.
+ * Uses an in-flight guard so ticks never overlap and never creates per-order timers.
+ */
+export function startOrderSimulatorSweeper(options: {
+  prisma: PrismaClient;
+  stepIntervalMs: number;
+  pollIntervalMs?: number;
+  onError?: (error: unknown) => void;
+}): SimulatorHandle {
+  if (options.stepIntervalMs <= 0) {
+    return { stop: () => undefined };
+  }
+
+  const intervalMs = Math.max(
+    100,
+    options.pollIntervalMs ?? Math.min(options.stepIntervalMs, 5_000),
+  );
+  let stopped = false;
+  let inFlight = false;
+
+  const tick = () => {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    void syncAllActiveSimulatedOrders(options.prisma, options.stepIntervalMs)
+      .catch((error) => {
+        options.onError?.(error);
+      })
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+
+  const timer = setInterval(tick, intervalMs);
+  timer.unref();
+
+  return {
+    stop: () => {
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
 }
 
 /**

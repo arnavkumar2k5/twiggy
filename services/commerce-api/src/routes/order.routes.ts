@@ -103,7 +103,7 @@ export function createOrderRouter(deps: OrderServiceDeps, requireAuth: RequestHa
         userId: req.auth.userId,
         targetStatus: req.body.targetStatus,
       });
-      res.status(200).json(formatOrderResponse(order));
+      res.status(200).json(formatOrderResponse(order, deps.simulatorStepMs));
     }),
   );
 

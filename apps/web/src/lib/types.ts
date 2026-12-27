@@ -151,6 +151,14 @@ export type OrderStatus =
   | 'DELIVERED'
   | 'CANCELLED';
 
+export interface OrderSimulationInfo {
+  enabled: boolean;
+  stepIntervalMs: number;
+  nextStatus: OrderStatus | null;
+  nextStatusAt: string | null;
+  estimatedDeliveryAt: string | null;
+}
+
 export interface OrderData {
   id: string;
   restaurantId: string;
@@ -162,6 +170,7 @@ export interface OrderData {
   estimatedMinutes: number | null;
   specialInstructions: string | null;
   cancellationReason: string | null;
+  simulation?: OrderSimulationInfo;
   timestamps: {
     createdAt: string;
     updatedAt: string;

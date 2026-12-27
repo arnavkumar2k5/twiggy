@@ -9,6 +9,8 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  Mic,
+  MicOff,
   Package,
   Plus,
   Send,
@@ -17,6 +19,8 @@ import {
   Square,
   Trash2,
   User,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { formatInr } from '@/lib/order-status';
@@ -29,6 +33,27 @@ import {
   normalizeActivePendingConfirmation,
   removeOrderId,
 } from '@/lib/tool-labels';
+import {
+  appendTranscriptToInput,
+  createSpeechPlaybackController,
+  DEFAULT_AUTO_SPEAK,
+  DEFAULT_VOICE_LANGUAGE_MODE,
+  getRecognitionLangForMode,
+  getVoiceModeConfig,
+  isSpeechRecognitionSupported,
+  isSpeechSynthesisSupported,
+  startVoiceInputSession,
+  VOICE_LANGUAGE_OPTIONS,
+  type SpeechPlaybackController,
+  type VoiceInputSession,
+  type VoiceLanguageMode,
+} from '@/lib/voice';
+import {
+  isRecorderSupported,
+  startRecordedTranscription,
+  type RecorderSession,
+} from '@/lib/recorder';
+import { loadVoiceMode, saveVoiceMode, speechLangForText } from '@/lib/voice-preferences';
 import type {
   CartData,
   ChatMessage,
@@ -78,8 +103,192 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
   const [leftDrawerOpen, setLeftDrawerOpen] = useState(false);
   const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
 
+  const [voiceInputSupported, setVoiceInputSupported] = useState(false);
+  const [voiceOutputSupported, setVoiceOutputSupported] = useState(false);
+  const [isListening, setIsListening] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [recorderSupported, setRecorderSupported] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const [voiceMode, setVoiceMode] = useState<VoiceLanguageMode>(DEFAULT_VOICE_LANGUAGE_MODE);
+  const [voiceModeActive, setVoiceModeActive] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [autoSpeak, setAutoSpeak] = useState(DEFAULT_AUTO_SPEAK);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+
   const abortRef = useRef<AbortController | null>(null);
+  const voiceSessionRef = useRef<VoiceInputSession | null>(null);
+  const recorderRef = useRef<RecorderSession | null>(null);
+  // Bumped on cancel so a late browser result can never refill a cleared input.
+  const voiceGenerationRef = useRef(0);
+  const speechControllerRef = useRef<SpeechPlaybackController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const autoSpeakRef = useRef(DEFAULT_AUTO_SPEAK);
+
+  useEffect(() => {
+    autoSpeakRef.current = autoSpeak;
+  }, [autoSpeak]);
+
+  useEffect(() => {
+    setVoiceInputSupported(isSpeechRecognitionSupported());
+    setVoiceOutputSupported(isSpeechSynthesisSupported());
+    setRecorderSupported(isRecorderSupported());
+    const savedMode = loadVoiceMode(initialSession.user.id);
+    if (savedMode) {
+      setVoiceMode(savedMode);
+      setVoiceModeActive(true);
+    }
+    const controller = createSpeechPlaybackController();
+    speechControllerRef.current = controller;
+    return () => {
+      voiceSessionRef.current?.abort();
+      recorderRef.current?.abort();
+      controller.stop();
+      speechControllerRef.current = null;
+    };
+  }, [initialSession.user.id]);
+
+  const selectVoiceMode = useCallback(
+    (mode: VoiceLanguageMode) => {
+      setVoiceMode(mode);
+      setVoiceModeActive(true);
+      saveVoiceMode(session.user.id, mode);
+    },
+    [session.user.id],
+  );
+
+  /** User pressed Stop: keep what was said. */
+  const stopVoiceInput = useCallback(() => {
+    recorderRef.current?.stop();
+    voiceSessionRef.current?.stop();
+    voiceSessionRef.current = null;
+    setIsListening(false);
+    setInterimTranscript('');
+  }, []);
+
+  /** Sending or switching chats: discard anything still being recognized. */
+  const cancelVoiceInput = useCallback(() => {
+    voiceGenerationRef.current++;
+    recorderRef.current?.abort();
+    recorderRef.current = null;
+    voiceSessionRef.current?.abort();
+    voiceSessionRef.current = null;
+    setIsListening(false);
+    setIsTranscribing(false);
+    setInterimTranscript('');
+  }, []);
+
+  const stopVoiceOutput = useCallback(() => {
+    speechControllerRef.current?.stop();
+    setSpeakingMessageId(null);
+  }, []);
+
+  const startSpeakingMessage = useCallback((messageId: string, content: string) => {
+    const controller = speechControllerRef.current;
+    if (!controller || !isSpeechSynthesisSupported()) {
+      setSpeakingMessageId(null);
+      setVoiceError('Voice playback is not supported in this browser.');
+      return;
+    }
+    controller.speak({
+      messageId,
+      text: content,
+      preferredLang: speechLangForText(content),
+      onStart: () => setSpeakingMessageId(messageId),
+      onEnd: () => setSpeakingMessageId(null),
+      onError: (msg) => setVoiceError(msg),
+    });
+  }, []);
+
+  const handleToggleVoiceInput = useCallback(() => {
+    setVoiceError(null);
+    if (isListening || recorderRef.current) {
+      stopVoiceInput();
+      return;
+    }
+    const useRecorder = voiceMode === 'hinglish' && recorderSupported;
+    if (!useRecorder && !voiceInputSupported) {
+      setVoiceError(
+        'Voice input is not supported in this browser. Try Chrome or Edge, or continue typing.',
+      );
+      return;
+    }
+    stopVoiceOutput();
+    selectVoiceMode(voiceMode);
+    const generation = ++voiceGenerationRef.current;
+    const isStale = () => generation !== voiceGenerationRef.current;
+
+    if (useRecorder) {
+      recorderRef.current = startRecordedTranscription({
+        onRecording: () => setIsListening(true),
+        onTranscribing: () => {
+          setIsListening(false);
+          setIsTranscribing(true);
+        },
+        onTranscript: (transcript) => {
+          if (!isStale()) setInput((prev) => appendTranscriptToInput(prev, transcript));
+        },
+        onError: (message) => setVoiceError(message),
+        onDone: () => {
+          if (isStale()) return;
+          recorderRef.current = null;
+          setIsListening(false);
+          setIsTranscribing(false);
+        },
+      });
+      return;
+    }
+
+    const recognitionLang = getRecognitionLangForMode(voiceMode);
+    const sessionHandle = startVoiceInputSession({
+      lang: recognitionLang,
+      onInterim: (transcript) => {
+        if (isStale()) return;
+        setInterimTranscript(transcript);
+      },
+      onFinal: (transcript) => {
+        // Place recognized speech into the editable input — never auto-send or auto-confirm.
+        if (isStale()) return;
+        setInput((prev) => appendTranscriptToInput(prev, transcript));
+        setInterimTranscript('');
+      },
+      onError: (message) => {
+        setVoiceError(message);
+        setInterimTranscript('');
+      },
+      onStateChange: (listening) => {
+        setIsListening(listening);
+        if (!listening) {
+          voiceSessionRef.current = null;
+          setInterimTranscript('');
+        }
+      },
+    });
+    voiceSessionRef.current = sessionHandle;
+  }, [
+    isListening,
+    recorderSupported,
+    selectVoiceMode,
+    stopVoiceInput,
+    stopVoiceOutput,
+    voiceInputSupported,
+    voiceMode,
+  ]);
+
+  const handleToggleSpeakMessage = useCallback(
+    (messageId: string, content: string) => {
+      setVoiceError(null);
+      if (speakingMessageId === messageId) {
+        stopVoiceOutput();
+        return;
+      }
+      if (!voiceOutputSupported) {
+        setVoiceError('Voice playback is not supported in this browser.');
+        return;
+      }
+      startSpeakingMessage(messageId, content);
+    },
+    [speakingMessageId, startSpeakingMessage, stopVoiceOutput, voiceOutputSupported],
+  );
 
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -145,6 +354,9 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
   }, [pendingConfirmation]);
 
   const loadConversation = async (id: string) => {
+    cancelVoiceInput();
+    stopVoiceOutput();
+    setVoiceError(null);
     setChatError(null);
     setPendingConfirmation(null);
     setPlacedOrderIds([]);
@@ -170,6 +382,9 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
   };
 
   const startNewChat = () => {
+    cancelVoiceInput();
+    stopVoiceOutput();
+    setVoiceError(null);
     abortRef.current?.abort();
     setActiveConvId(null);
     setMessages([]);
@@ -200,8 +415,11 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
 
   const sendMessage = async (rawText: string) => {
     const trimmed = rawText.trim();
-    if (!trimmed || streaming) return;
+    // While recording or transcribing, sending would silently drop the spoken words.
+    if (!trimmed || streaming || isTranscribing || recorderRef.current) return;
 
+    cancelVoiceInput();
+    setVoiceError(null);
     setChatError(null);
     setInput('');
 
@@ -229,12 +447,24 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
     let placedOrderId: string | null = null;
 
     try {
+      const requestBody: {
+        message: string;
+        conversationId?: string;
+        preferredLanguage?: VoiceLanguageMode;
+      } = { message: trimmed };
+      if (activeConvId) {
+        requestBody.conversationId = activeConvId;
+      }
+      // Once chosen, the mode is remembered and sent with every turn. Users who never
+      // chose one keep automatic language detection.
+      if (voiceModeActive) {
+        requestBody.preferredLanguage = voiceMode;
+      }
+
       const res = await fetch('/api/agent/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          activeConvId ? { message: trimmed, conversationId: activeConvId } : { message: trimmed },
-        ),
+        body: JSON.stringify(requestBody),
         signal: controller.signal,
       });
 
@@ -352,6 +582,9 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
                 : m,
             ),
           );
+          if (autoSpeakRef.current && event.message && isSpeechSynthesisSupported()) {
+            startSpeakingMessage(assistantMsgId, event.message);
+          }
         } else if (event.type === 'error') {
           setChatError(event.message);
         }
@@ -648,6 +881,39 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
           </div>
 
           <div className="flex items-center gap-2">
+            {voiceOutputSupported && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoSpeak((prev) => {
+                    const next = !prev;
+                    if (!next) stopVoiceOutput();
+                    return next;
+                  });
+                }}
+                aria-pressed={autoSpeak}
+                aria-label={
+                  autoSpeak ? 'Disable automatic voice replies' : 'Enable automatic voice replies'
+                }
+                title={
+                  autoSpeak
+                    ? 'Voice replies on (click to mute)'
+                    : 'Voice replies off (click to auto-read)'
+                }
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
+                  autoSpeak
+                    ? 'border-brand/40 bg-brand-soft text-brand'
+                    : 'border-line bg-surface text-muted hover:bg-canvas hover:text-ink'
+                }`}
+              >
+                {autoSpeak ? (
+                  <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span className="hidden sm:inline">{autoSpeak ? 'Voice on' : 'Voice off'}</span>
+              </button>
+            )}
             <DietBadge diet={session.profile.diet} />
             <button
               type="button"
@@ -710,7 +976,40 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
                     )}
                     {msg.content ? (
                       msg.role === 'assistant' ? (
-                        <MarkdownMessage content={msg.content} />
+                        <>
+                          <MarkdownMessage content={msg.content} />
+                          {!(streaming && msg.id === messages[messages.length - 1]?.id) && (
+                            <div className="mt-2 flex items-center justify-end border-t border-line/60 pt-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleSpeakMessage(msg.id, msg.content)}
+                                aria-label={
+                                  speakingMessageId === msg.id
+                                    ? 'Stop reading response aloud'
+                                    : 'Read response aloud'
+                                }
+                                aria-pressed={speakingMessageId === msg.id}
+                                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                                  speakingMessageId === msg.id
+                                    ? 'bg-brand-soft text-brand'
+                                    : 'text-muted hover:bg-canvas hover:text-ink'
+                                }`}
+                              >
+                                {speakingMessageId === msg.id ? (
+                                  <>
+                                    <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Stop</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Listen</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
+                        </>
                       ) : (
                         <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
                       )
@@ -794,6 +1093,99 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
         </div>
 
         <div className="border-t border-line bg-surface px-4 py-3 sm:px-6">
+          {(voiceInputSupported || voiceOutputSupported || recorderSupported) && (
+            <div className="mx-auto mb-2 flex max-w-2xl flex-wrap items-center justify-between gap-2">
+              <div
+                role="group"
+                aria-label="Voice language mode"
+                className="inline-flex items-center rounded-xl border border-line bg-canvas p-0.5"
+              >
+                {VOICE_LANGUAGE_OPTIONS.map((option) => {
+                  const selected = voiceMode === option.mode && voiceModeActive;
+                  return (
+                    <button
+                      key={option.mode}
+                      type="button"
+                      onClick={() => {
+                        selectVoiceMode(option.mode);
+                        setVoiceError(null);
+                      }}
+                      disabled={isListening || isTranscribing || streaming}
+                      aria-pressed={selected}
+                      aria-label={`${option.fullName} voice mode (${option.recognitionLang}, ${option.responseStyle})`}
+                      title={option.title}
+                      className={`rounded-[9px] px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-40 ${
+                        selected ? 'bg-brand text-white shadow-xs' : 'text-muted hover:text-ink'
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <span className="text-[11px] text-muted">
+                {voiceModeActive
+                  ? voiceMode === 'hinglish'
+                    ? recorderSupported
+                      ? 'Hinglish mode · record, stop, then review before sending'
+                      : 'Hinglish mode · en-IN (best-effort; review transcript before sending)'
+                    : `${getVoiceModeConfig(voiceMode).fullName} mode · ${getVoiceModeConfig(voiceMode).recognitionLang}`
+                  : 'Auto language for typing · Select mode for voice'}
+              </span>
+            </div>
+          )}
+          {(isListening || isTranscribing || voiceError) && (
+            <div className="mx-auto mb-2 max-w-2xl">
+              {isTranscribing && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-xl border border-brand/30 bg-brand-soft/60 px-3 py-2 text-xs text-ink"
+                >
+                  Transcribing your recording...
+                </div>
+              )}
+              {isListening && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand/30 bg-brand-soft/60 px-3 py-2 text-xs text-ink"
+                >
+                  <span className="inline-flex items-center gap-2 font-medium">
+                    <span
+                      className="h-2 w-2 animate-pulse rounded-full bg-red-500"
+                      aria-hidden="true"
+                    />
+                    Listening ({getVoiceModeConfig(voiceMode).fullName})
+                    {interimTranscript ? `: “${interimTranscript}”` : '...'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={stopVoiceInput}
+                    className="rounded-lg bg-surface px-2 py-1 text-[11px] font-semibold text-ink hover:bg-canvas"
+                  >
+                    Stop
+                  </button>
+                </div>
+              )}
+              {voiceError && (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-warn/30 bg-warn-soft px-3 py-2 text-xs text-warn"
+                >
+                  <span>{voiceError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setVoiceError(null)}
+                    aria-label="Dismiss voice notice"
+                    className="rounded p-0.5 hover:bg-white/60"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -801,6 +1193,33 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
             }}
             className="mx-auto flex max-w-2xl items-end gap-2"
           >
+            <button
+              type="button"
+              onClick={handleToggleVoiceInput}
+              disabled={streaming || isTranscribing}
+              aria-label={isListening ? 'Stop voice recording' : 'Start voice input'}
+              aria-pressed={isListening}
+              title={
+                isListening
+                  ? 'Stop recording'
+                  : voiceInputSupported || recorderSupported
+                    ? `Speak your order (${getVoiceModeConfig(voiceMode).fullName} · ${getRecognitionLangForMode(voiceMode)})`
+                    : 'Voice input unavailable in this browser'
+              }
+              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                isListening
+                  ? 'border-red-300 bg-red-50 text-red-600 hover:bg-red-100'
+                  : voiceInputSupported || recorderSupported
+                    ? 'border-line bg-canvas text-ink hover:border-brand/40 hover:bg-brand-soft/40'
+                    : 'border-line bg-canvas text-muted'
+              }`}
+            >
+              {isListening ? (
+                <MicOff className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Mic className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -810,7 +1229,11 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
                   void sendMessage(input);
                 }
               }}
-              placeholder="Ask Genie for restaurants, menus, or dishes..."
+              placeholder={
+                isListening
+                  ? 'Listening... review transcript before sending'
+                  : 'Ask Genie for restaurants, menus, or dishes...'
+              }
               rows={1}
               className="max-h-32 min-h-[44px] flex-1 resize-none rounded-xl border border-line bg-canvas px-3.5 py-2.5 text-sm text-ink placeholder:text-muted focus:border-brand focus:bg-surface"
             />
@@ -826,7 +1249,7 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
             ) : (
               <button
                 type="submit"
-                disabled={!input.trim()}
+                disabled={!input.trim() || isListening || isTranscribing}
                 className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-brand px-4 text-sm font-semibold text-white transition hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Send className="h-4 w-4" aria-hidden="true" />

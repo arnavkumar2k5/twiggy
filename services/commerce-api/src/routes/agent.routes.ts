@@ -78,6 +78,7 @@ export function createAgentRouter(config: AgentRouterConfig, requireAuth: Reques
         const result = await runGenieAgent({
           message: req.body.message,
           conversationId: req.body.conversationId,
+          preferredLanguage: req.body.preferredLanguage,
           userProfile: {
             userId: user.id,
             email: user.email,
@@ -165,6 +166,7 @@ export function createAgentRouter(config: AgentRouterConfig, requireAuth: Reques
         await runGenieAgent({
           message: req.body.message,
           conversationId: req.body.conversationId,
+          preferredLanguage: req.body.preferredLanguage,
           userProfile: {
             userId: user.id,
             email: user.email,

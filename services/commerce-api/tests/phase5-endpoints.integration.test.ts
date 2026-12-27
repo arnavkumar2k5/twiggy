@@ -8,6 +8,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import type { GeminiGenerator, McpClientAdapter } from '@twiggy/agent';
 import { createPrismaClient } from '@twiggy/database';
 import { createApp } from '../src/app.js';
+import { syncAllActiveSimulatedOrders } from '../src/services/order-simulator.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -90,6 +91,7 @@ describe.skipIf(!hasDatabaseUrl)('Phase 5 Backend Additions (Profile PATCH & Age
   const app = createApp({
     prisma,
     jwtSecret: testJwtSecret,
+    simulatorStepMs: 0,
     agent: {
       geminiModel: 'gemini-3.5-flash-lite',
       mcpServerUrl: 'http://127.0.0.1:4001/mcp',
@@ -436,5 +438,90 @@ describe.skipIf(!hasDatabaseUrl)('Phase 5 Backend Additions (Profile PATCH & Age
     expect(delivered.body.status).toBe('DELIVERED');
     expect(delivered.body.timestamps.outForDeliveryAt).toBeTruthy();
     expect(delivered.body.timestamps.deliveredAt).toBeTruthy();
+    expect(delivered.body.simulation).toMatchObject({
+      enabled: true,
+      stepIntervalMs: 10_000,
+      nextStatus: null,
+      estimatedDeliveryAt: null,
+    });
+
+    // Repeated refresh after delivery never alters deliveredAt.
+    const deliveredAtBefore = delivered.body.timestamps.deliveredAt;
+    const deliveredAgain = await request(simApp)
+      .get(`/api/orders/${orderId}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(deliveredAgain.body.status).toBe('DELIVERED');
+    expect(deliveredAgain.body.timestamps.deliveredAt).toBe(deliveredAtBefore);
+
+    // User isolation: another user cannot read, cancel, or advance User 1's order.
+    const otherSignup = await request(simApp)
+      .post('/api/auth/signup')
+      .send({
+        email: `test-sim-other-${randomUUID()}@example.com`,
+        password: `Pass-${randomUUID().slice(0, 8)}`,
+        name: 'Other User',
+        diet: 'nonveg',
+        allergens: [],
+        city: 'Delhi',
+        deliveryAddress: '20 CP, Delhi',
+      });
+    const otherToken = otherSignup.body.token as string;
+    createdUserIds.push(otherSignup.body.user.id as string);
+
+    const otherGet = await request(simApp)
+      .get(`/api/orders/${orderId}`)
+      .set('Authorization', `Bearer ${otherToken}`);
+    expect(otherGet.status).toBe(404);
+    const otherCancel = await request(simApp)
+      .post(`/api/orders/${orderId}/cancel`)
+      .set('Authorization', `Bearer ${otherToken}`)
+      .send({});
+    expect(otherCancel.status).toBe(404);
+    const otherAdvance = await request(simApp)
+      .post(`/api/orders/${orderId}/advance`)
+      .set('Authorization', `Bearer ${otherToken}`)
+      .send({});
+    expect(otherAdvance.status).toBe(404);
+
+    // Second order: verify simulation metadata on PLACED, cancellation stops progression,
+    // and startup catch-up (`syncAllActiveSimulatedOrders`) never revives cancelled orders.
+    await request(simApp)
+      .post('/api/cart/items')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ dishId: dish!.id, quantity: 1 });
+    const preview2 = await request(simApp)
+      .post('/api/orders/preview')
+      .set('Authorization', `Bearer ${token}`)
+      .send({});
+    const placed2 = await request(simApp)
+      .post('/api/orders/place')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ confirmationId: preview2.body.confirmationId, confirmHighValue: true });
+    expect(placed2.status).toBe(201);
+    expect(placed2.body.simulation).toMatchObject({
+      enabled: true,
+      stepIntervalMs: 10_000,
+      nextStatus: 'ACCEPTED',
+    });
+    expect(placed2.body.simulation.estimatedDeliveryAt).toBeTruthy();
+
+    const cancelled2 = await request(simApp)
+      .post(`/api/orders/${placed2.body.id}/cancel`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ reason: 'Changed mind' });
+    expect(cancelled2.status).toBe(200);
+    expect(cancelled2.body.status).toBe('CANCELLED');
+
+    await prisma.order.update({
+      where: { id: placed2.body.id },
+      data: { placedAt: new Date(Date.now() - 120_000) },
+    });
+    await syncAllActiveSimulatedOrders(prisma, 10_000);
+    const afterCatchUp = await request(simApp)
+      .get(`/api/orders/${placed2.body.id}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(afterCatchUp.status).toBe(200);
+    expect(afterCatchUp.body.status).toBe('CANCELLED');
+    expect(afterCatchUp.body.timestamps.acceptedAt).toBeNull();
   });
 });

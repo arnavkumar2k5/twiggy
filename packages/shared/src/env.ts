@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   DEFAULT_HIGH_VALUE_ORDER_THRESHOLD_INR,
   DEFAULT_ORDER_CONFIRMATION_TTL_SECONDS,
+  DEFAULT_ORDER_SIMULATOR_STEP_MS,
 } from './constants.js';
 import { seedFormatSchema } from './schemas.js';
 
@@ -40,9 +41,10 @@ export const commerceApiEnvSchema = z.object({
     .int()
     .positive()
     .default(DEFAULT_HIGH_VALUE_ORDER_THRESHOLD_INR),
-  // Order status simulator step duration in ms. 0 = disabled (orders stay PLACED until advanced manually).
+  // Order status simulator step duration in ms. Defaults to 15000 (15s/stage, ~60s total).
+  // 0 = disabled (orders stay PLACED until advanced manually).
   // > 0 = DB-backed elapsed-time progression (1 step per interval: PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED).
-  ORDER_SIMULATOR_STEP_MS: z.coerce.number().int().min(0).default(0),
+  ORDER_SIMULATOR_STEP_MS: z.coerce.number().int().min(0).default(DEFAULT_ORDER_SIMULATOR_STEP_MS),
   // Server-side Genie Agent configuration (Phase 4). Never expose GEMINI_API_KEY to clients.
   GEMINI_API_KEY: z.string().min(1).optional(),
   GEMINI_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
@@ -72,7 +74,7 @@ export const mcpServerEnvSchema = z.object({
     .int()
     .positive()
     .default(DEFAULT_HIGH_VALUE_ORDER_THRESHOLD_INR),
-  ORDER_SIMULATOR_STEP_MS: z.coerce.number().int().min(0).default(0),
+  ORDER_SIMULATOR_STEP_MS: z.coerce.number().int().min(0).default(DEFAULT_ORDER_SIMULATOR_STEP_MS),
 });
 
 export type DatabaseEnv = z.infer<typeof databaseEnvSchema>;
