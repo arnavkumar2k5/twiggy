@@ -1,0 +1,48 @@
+{
+  "name": "twiggy-genie",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.6.5",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "@prisma/client",
+      "@prisma/engines",
+      "bcrypt",
+      "esbuild",
+      "prisma"
+    ]
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "test:seed": "pnpm --filter @twiggy/database test",
+    "eval:live": "node evals/run-eval.mjs",
+    "db:generate": "pnpm --filter @twiggy/database db:generate",
+    "db:validate": "pnpm --filter @twiggy/database db:validate",
+    "db:migrate": "pnpm --filter @twiggy/database db:migrate",
+    "db:migrate:deploy": "pnpm --filter @twiggy/database db:migrate:deploy",
+    "db:seed": "pnpm --filter @twiggy/database db:seed",
+    "db:studio": "pnpm --filter @twiggy/database db:studio",
+    "clean": "turbo run clean"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.24.0",
+    "eslint": "^9.24.0",
+    "eslint-config-prettier": "^10.1.1",
+    "globals": "^16.0.0",
+    "prettier": "^3.5.3",
+    "turbo": "^2.5.0",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.29.0"
+  }
+}

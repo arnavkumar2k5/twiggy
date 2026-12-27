@@ -1,0 +1,42 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "globalDependencies": [".env"],
+  "globalEnv": ["NODE_ENV", "DATABASE_URL", "DIRECT_URL", "DATASET_DIR", "SEED_FORMAT"],
+  "tasks": {
+    "db:generate": {
+      "cache": false
+    },
+    "@twiggy/database#build": {
+      "dependsOn": ["^build", "db:generate"],
+      "outputs": ["dist/**"]
+    },
+    "@twiggy/database#typecheck": {
+      "dependsOn": ["^build", "db:generate"]
+    },
+    "@twiggy/database#test": {
+      "dependsOn": ["^build", "db:generate"],
+      "cache": false
+    },
+    "build": {
+      "dependsOn": ["^build", "^db:generate"],
+      "outputs": [".next/**", "!.next/cache/**", "dist/**"]
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true
+    },
+    "typecheck": {
+      "dependsOn": ["^build", "^db:generate"]
+    },
+    "lint": {
+      "dependsOn": ["^build"]
+    },
+    "test": {
+      "dependsOn": ["^build", "^db:generate"],
+      "cache": false
+    },
+    "clean": {
+      "cache": false
+    }
+  }
+}
