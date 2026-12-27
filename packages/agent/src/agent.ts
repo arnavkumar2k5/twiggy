@@ -6,6 +6,7 @@ import {
   isExplicitHighValueConfirmation,
   isExplicitOrderConfirmation,
   redactSensitiveRecord,
+  sanitizePreviewOrderArgs,
   sanitizeText,
   summarizeToolResult,
 } from './safety.js';
@@ -37,11 +38,14 @@ export interface RunGenieAgentOptions {
   signal?: AbortSignal;
 }
 
+function isPendingConfirmationActive(state: PendingConfirmationState): boolean {
+  return Boolean(
+    state.confirmationId && (!state.expiresAt || state.expiresAt.getTime() > Date.now()),
+  );
+}
+
 function buildPendingSummary(state: PendingConfirmationState): PendingConfirmationSummary | null {
-  if (!state.confirmationId) return null;
-  if (state.expiresAt && state.expiresAt.getTime() <= Date.now()) {
-    return null;
-  }
+  if (!isPendingConfirmationActive(state)) return null;
   return {
     required: true,
     requiresHighValue: state.requiresHighValue,
@@ -90,9 +94,11 @@ export async function runGenieAgent(options: RunGenieAgentOptions): Promise<Agen
 
   // Clone pending confirmation state so we can update it safely across tool calls.
   let pending: PendingConfirmationState = { ...conversation.pendingConfirmation };
+  let pendingExpired = false;
   if (pending.confirmationId) {
     secretsToMask.push(pending.confirmationId);
     if (pending.expiresAt && pending.expiresAt.getTime() <= Date.now()) {
+      pendingExpired = true;
       pending = {
         confirmationId: null,
         totalInr: null,
@@ -190,10 +196,14 @@ export async function runGenieAgent(options: RunGenieAgentOptions): Promise<Agen
           throw new AgentError(499, 'REQUEST_CANCELLED', 'Request was cancelled by client.');
         }
         const toolName = call.name ?? '';
-        const rawArgs =
+        const incomingArgs =
           call.args && typeof call.args === 'object'
             ? { ...call.args }
             : ({} as Record<string, unknown>);
+        const rawArgs =
+          toolName === 'preview_order'
+            ? sanitizePreviewOrderArgs(incomingArgs, options.userProfile, options.message).args
+            : incomingArgs;
         const order = ++toolSequence;
         const toolCallId = `tool-${order}`;
         const safeInput = redactSensitiveRecord(rawArgs, secretsToMask);
@@ -245,6 +255,53 @@ export async function runGenieAgent(options: RunGenieAgentOptions): Promise<Agen
           continue;
         }
 
+        // Reuse an unexpired pending confirmation instead of issuing a redundant preview_order
+        // when the user is explicitly confirming the order.
+        if (
+          toolName === 'preview_order' &&
+          isExplicitOrderConfirmation(options.message) &&
+          isPendingConfirmationActive(pending)
+        ) {
+          const durationMs = Date.now() - startedAt;
+          const summary = sanitizeText(
+            `Reused existing valid order preview (total ₹${pending.totalInr ?? 'unknown'}, original ETA preserved).`,
+            secretsToMask,
+          );
+          toolTraces.push({
+            toolName,
+            inputSummary: safeInput,
+            status: 'success',
+            resultSummary: summary,
+            durationMs,
+          });
+          emit({
+            type: 'tool_end',
+            id: toolCallId,
+            toolName,
+            status: 'success',
+            resultSummary: summary,
+            durationMs,
+            order,
+          });
+          const reusedResponse: Record<string, unknown> = {
+            status: 'reused',
+            reusedExistingPreview: true,
+            requiresExtraConfirmation: pending.requiresHighValue,
+            expiresAt: pending.expiresAt ? pending.expiresAt.toISOString() : null,
+            note: 'An unexpired order preview already exists for this cart. Its original total and ETA are preserved. Do not call preview_order again; call place_order directly.',
+          };
+          if (pending.totalInr !== null) {
+            reusedResponse.pricing = { totalInr: pending.totalInr };
+          }
+          functionResponseParts.push({
+            functionResponse: {
+              name: toolName,
+              response: reusedResponse,
+            },
+          });
+          continue;
+        }
+
         // Deterministic confirmation guardrails enforced OUTSIDE the LLM.
         if (toolName === 'place_order') {
           if (!isExplicitOrderConfirmation(options.message)) {
@@ -257,8 +314,26 @@ export async function runGenieAgent(options: RunGenieAgentOptions): Promise<Agen
 
           if (!pending.confirmationId) {
             recordError(
-              'PREVIEW_REQUIRED',
-              'No active order preview confirmation exists. Call preview_order first and ask the user to confirm.',
+              pendingExpired ? 'CONFIRMATION_EXPIRED' : 'PREVIEW_REQUIRED',
+              pendingExpired
+                ? 'The order preview confirmation has expired. Call preview_order again and ask the user to confirm.'
+                : 'No active order preview confirmation exists. Call preview_order first and ask the user to confirm.',
+            );
+            continue;
+          }
+
+          if (pending.expiresAt && pending.expiresAt.getTime() <= Date.now()) {
+            pendingExpired = true;
+            pending = {
+              confirmationId: null,
+              totalInr: null,
+              requiresHighValue: false,
+              highValueWarned: false,
+              expiresAt: null,
+            };
+            recordError(
+              'CONFIRMATION_EXPIRED',
+              'The order preview confirmation has expired. Call preview_order again and ask the user to confirm.',
             );
             continue;
           }
@@ -308,6 +383,7 @@ export async function runGenieAgent(options: RunGenieAgentOptions): Promise<Agen
             if (confirmationId) {
               secretsToMask.push(confirmationId);
             }
+            pendingExpired = false;
             pending = {
               confirmationId,
               totalInr: typeof pricing?.totalInr === 'number' ? pricing.totalInr : null,

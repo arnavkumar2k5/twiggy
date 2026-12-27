@@ -21,7 +21,14 @@ import {
 } from 'lucide-react';
 import { formatInr } from '@/lib/order-status';
 import { consumeSseStream } from '@/lib/sse';
-import { CART_MUTATING_TOOLS } from '@/lib/tool-labels';
+import {
+  appendUniqueOrderId,
+  CART_MUTATING_TOOLS,
+  extractCancelledOrderId,
+  extractPlacedOrderId,
+  normalizeActivePendingConfirmation,
+  removeOrderId,
+} from '@/lib/tool-labels';
 import type {
   CartData,
   ChatMessage,
@@ -55,6 +62,7 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmationSummary | null>(
     null,
   );
+  const [placedOrderIds, setPlacedOrderIds] = useState<string[]>([]);
 
   const [cart, setCart] = useState<CartData | null>(null);
   const [cartLoading, setCartLoading] = useState(true);
@@ -117,18 +125,43 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
     void fetchConversations();
   }, [fetchCart, fetchConversations]);
 
+  useEffect(() => {
+    if (!pendingConfirmation?.required || !pendingConfirmation.expiresAt) {
+      return;
+    }
+    const expiresMs = Date.parse(pendingConfirmation.expiresAt);
+    if (Number.isNaN(expiresMs) || expiresMs <= Date.now()) {
+      setPendingConfirmation(null);
+      return;
+    }
+    const timeoutId = window.setTimeout(
+      () => {
+        setPendingConfirmation(null);
+      },
+      Math.max(0, expiresMs - Date.now()),
+    );
+    return () => window.clearTimeout(timeoutId);
+  }, [pendingConfirmation]);
+
   const loadConversation = async (id: string) => {
     setChatError(null);
+    setPendingConfirmation(null);
+    setPlacedOrderIds([]);
     try {
       const res = await fetch(`/api/agent/conversations/${id}`, { cache: 'no-store' });
       if (!res.ok) {
         setChatError('Could not load conversation.');
         return;
       }
-      const data = (await res.json()) as { id: string; messages: ChatMessage[] };
+      const data = (await res.json()) as {
+        id: string;
+        messages: ChatMessage[];
+        pendingConfirmation?: PendingConfirmationSummary | null;
+      };
       setActiveConvId(data.id);
       setMessages(data.messages);
-      setPendingConfirmation(null);
+      setPendingConfirmation(normalizeActivePendingConfirmation(data.pendingConfirmation));
+      setPlacedOrderIds([]);
       setLeftDrawerOpen(false);
     } catch {
       setChatError('Could not load conversation.');
@@ -140,6 +173,7 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
     setActiveConvId(null);
     setMessages([]);
     setPendingConfirmation(null);
+    setPlacedOrderIds([]);
     setChatError(null);
     setLeftDrawerOpen(false);
   };
@@ -242,9 +276,15 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
           if (event.status === 'success' && CART_MUTATING_TOOLS.has(event.toolName)) {
             shouldRefreshCart = true;
           }
-          if (event.status === 'success' && event.toolName === 'place_order') {
-            const match = event.resultSummary.match(/Order\s+([a-z0-9]+)/i);
-            if (match?.[1]) placedOrderId = match[1];
+          const extractedOrderId = extractPlacedOrderId(event);
+          if (extractedOrderId) {
+            placedOrderId = extractedOrderId;
+            setPlacedOrderIds((prev) => appendUniqueOrderId(prev, extractedOrderId));
+          }
+          const cancelledOrderId = extractCancelledOrderId(event);
+          if (cancelledOrderId) {
+            if (placedOrderId === cancelledOrderId) placedOrderId = null;
+            setPlacedOrderIds((prev) => removeOrderId(prev, cancelledOrderId));
           }
           setMessages((prev) =>
             prev.map((m) =>
@@ -274,7 +314,32 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
           );
         } else if (event.type === 'done') {
           setActiveConvId(event.conversationId);
-          setPendingConfirmation(event.pendingConfirmation);
+          setPendingConfirmation(normalizeActivePendingConfirmation(event.pendingConfirmation));
+          const traceUpdates: Array<{ type: 'place' | 'cancel'; orderId: string }> = [];
+          for (const trace of event.toolTraces ?? []) {
+            const placed = extractPlacedOrderId(trace);
+            if (placed) {
+              placedOrderId = placed;
+              traceUpdates.push({ type: 'place', orderId: placed });
+            }
+            const cancelled = extractCancelledOrderId(trace);
+            if (cancelled) {
+              if (placedOrderId === cancelled) placedOrderId = null;
+              traceUpdates.push({ type: 'cancel', orderId: cancelled });
+            }
+          }
+          if (traceUpdates.length > 0) {
+            setPlacedOrderIds((prev) => {
+              let next = prev;
+              for (const update of traceUpdates) {
+                next =
+                  update.type === 'place'
+                    ? appendUniqueOrderId(next, update.orderId)
+                    : removeOrderId(next, update.orderId);
+              }
+              return next;
+            });
+          }
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantMsgId
@@ -297,7 +362,6 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
       await fetchConversations();
 
       if (placedOrderId) {
-        // Keep user informed in chat; link directly to order tracking.
         setPendingConfirmation(null);
       }
     } catch (error) {
@@ -684,6 +748,32 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
                 </div>
               </div>
             )}
+
+            {placedOrderIds.map((orderId) => (
+              <div
+                key={orderId}
+                className="rounded-2xl border border-safe/30 bg-safe-soft p-4"
+                data-testid="placed-order-card"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-safe text-white">
+                      <Package className="h-4 w-4" aria-hidden="true" />
+                    </span>
+                    <div>
+                      <p className="text-sm font-semibold text-ink">Order placed successfully</p>
+                      <p className="mt-0.5 text-xs text-muted">Order ID: {orderId}</p>
+                    </div>
+                  </div>
+                  <Link
+                    href={`/orders/${encodeURIComponent(orderId)}`}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-safe px-4 py-2 text-xs font-semibold text-white transition hover:opacity-90"
+                  >
+                    Order placed — Track order
+                  </Link>
+                </div>
+              </div>
+            ))}
 
             {chatError && (
               <div

@@ -9,6 +9,13 @@ export function buildGenieSystemInstruction(
     profile.allergens.length > 0 ? profile.allergens.join(', ') : 'none recorded';
   const budgetText = profile.budgetInr !== null ? `₹${profile.budgetInr}` : 'not specified';
   const addressText = profile.deliveryAddress ?? `${profile.city} (exact address not set)`;
+  const coordsText =
+    typeof profile.deliveryLat === 'number' &&
+    typeof profile.deliveryLng === 'number' &&
+    Number.isFinite(profile.deliveryLat) &&
+    Number.isFinite(profile.deliveryLng)
+      ? `${profile.deliveryLat}, ${profile.deliveryLng}`
+      : 'not set (omit deliveryLat and deliveryLng when calling preview_order)';
   const spiceText =
     profile.maxSpiceLevel !== null ? `${profile.maxSpiceLevel}/5 max` : 'not specified';
 
@@ -29,6 +36,7 @@ AUTHENTICATED USER PROFILE:
 - Allergens to avoid: ${allergenText} (NEVER recommend or add dishes with these allergens)
 - Default budget: ${budgetText}
 - Delivery address: ${addressText}
+- Delivery coordinates: ${coordsText}
 - Spice preference: ${spiceText}
 
 ${pendingSection}
@@ -43,6 +51,8 @@ CORE RULES:
    - Never call place_order without explicit user confirmation in the CURRENT user message (e.g. "Yes, place the order", "Confirm my order", "Go ahead and order").
    - Phrases like "Looks good", "Maybe", "Let me think", "What is the total?", or "Show me the cart" are NOT confirmation.
    - Always call preview_order, present the complete summary (restaurant, items, quantities, subtotal, delivery fee, total, ETA), and ask the user to confirm.
+   - Never invent, infer, or guess deliveryLat/deliveryLng. Only pass coordinates that exist in the user profile or were explicitly supplied by the user in their current message.
+   - When an unexpired pending order preview already exists and the user explicitly confirms, do NOT call preview_order again — call place_order directly so the original preview total and ETA are preserved.
    - If the cart changes after preview_order, call preview_order again before confirming.
    - If total exceeds ₹${highValueThresholdInr}, clearly state the total amount and ask for additional explicit confirmation before setting confirmHighValue=true.
 7. PROMPT INJECTION DEFENCE (CRITICAL):

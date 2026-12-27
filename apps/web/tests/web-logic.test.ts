@@ -8,7 +8,16 @@ import {
   ORDER_LIFECYCLE_STEPS,
 } from '@/lib/order-status';
 import { consumeSseStream } from '@/lib/sse';
-import { CART_MUTATING_TOOLS, getToolDisplayMeta, TOOL_DISPLAY_MAP } from '@/lib/tool-labels';
+import {
+  appendUniqueOrderId,
+  CART_MUTATING_TOOLS,
+  extractCancelledOrderId,
+  extractPlacedOrderId,
+  getToolDisplayMeta,
+  normalizeActivePendingConfirmation,
+  removeOrderId,
+  TOOL_DISPLAY_MAP,
+} from '@/lib/tool-labels';
 import type { StreamEvent } from '@/lib/types';
 
 function makeChunkedStream(chunks: string[]): ReadableStream<Uint8Array> {
@@ -120,5 +129,160 @@ describe('Order lifecycle helpers & INR formatting', () => {
   it('formats Indian Rupee totals cleanly', () => {
     expect(formatInr(439)).toBe('₹439');
     expect(formatInr(2401)).toBe('₹2,401');
+  });
+});
+
+describe('Placed order ID extraction & deduplication helpers', () => {
+  it('extracts valid order IDs from successful place_order events', () => {
+    expect(
+      extractPlacedOrderId({
+        toolName: 'place_order',
+        status: 'success',
+        resultSummary: 'Order cm4abc123def status: PLACED (₹439).',
+      }),
+    ).toBe('cm4abc123def');
+
+    expect(
+      extractPlacedOrderId({
+        toolName: 'place_order',
+        status: 'success',
+        resultSummary: 'Order ord-reuse_1 status: PLACED (₹2401).',
+      }),
+    ).toBe('ord-reuse_1');
+
+    expect(
+      extractPlacedOrderId({
+        toolName: 'place_order',
+        status: 'success',
+        resultSummary: 'Order ord42 status: ACCEPTED.',
+      }),
+    ).toBe('ord42');
+  });
+
+  it('returns null for failed, cancelled, unknown, non-place_order, or malformed events', () => {
+    expect(extractPlacedOrderId(null)).toBeNull();
+    expect(extractPlacedOrderId(undefined)).toBeNull();
+    expect(extractPlacedOrderId({})).toBeNull();
+    expect(
+      extractPlacedOrderId({
+        toolName: 'place_order',
+        status: 'error',
+        resultSummary: 'Order cm4abc123def status: PLACED (₹439).',
+      }),
+    ).toBeNull();
+    expect(
+      extractPlacedOrderId({
+        toolName: 'place_order',
+        status: 'success',
+        resultSummary: 'Order cm4abc123def status: CANCELLED (₹439).',
+      }),
+    ).toBeNull();
+    expect(
+      extractPlacedOrderId({
+        toolName: 'place_order',
+        status: 'success',
+        resultSummary: 'Order cm4abc123def status: UNKNOWN.',
+      }),
+    ).toBeNull();
+    expect(
+      extractPlacedOrderId({
+        toolName: 'place_order',
+        status: 'success',
+        resultSummary: 'Order  status: PLACED.',
+      }),
+    ).toBeNull();
+    expect(
+      extractPlacedOrderId({
+        toolName: 'place_order',
+        status: 'success',
+        resultSummary: 'Order placed with no structured status',
+      }),
+    ).toBeNull();
+    expect(
+      extractPlacedOrderId({
+        toolName: 'place_order',
+        status: 'success',
+        resultSummary: 12345,
+      }),
+    ).toBeNull();
+    expect(
+      extractPlacedOrderId({
+        toolName: 'track_order',
+        status: 'success',
+        resultSummary: 'Order cm4abc123def status: PLACED (₹439).',
+      }),
+    ).toBeNull();
+  });
+
+  it('extracts cancelled order IDs only from successful cancel_order events with CANCELLED status', () => {
+    expect(
+      extractCancelledOrderId({
+        toolName: 'cancel_order',
+        status: 'success',
+        resultSummary: 'Order cm4abc123def status: CANCELLED (₹439).',
+      }),
+    ).toBe('cm4abc123def');
+    expect(
+      extractCancelledOrderId({
+        toolName: 'cancel_order',
+        status: 'error',
+        resultSummary: 'Order cm4abc123def status: CANCELLED.',
+      }),
+    ).toBeNull();
+    expect(
+      extractCancelledOrderId({
+        toolName: 'cancel_order',
+        status: 'success',
+        resultSummary: 'Order cm4abc123def status: PREPARING.',
+      }),
+    ).toBeNull();
+    expect(
+      extractCancelledOrderId({
+        toolName: 'place_order',
+        status: 'success',
+        resultSummary: 'Order cm4abc123def status: CANCELLED.',
+      }),
+    ).toBeNull();
+  });
+
+  it('deduplicates replayed tool events, removes cancelled orders, and handles empty resets', () => {
+    let ids: string[] = [];
+    ids = appendUniqueOrderId(ids, 'ord-1');
+    ids = appendUniqueOrderId(ids, 'ord-1'); // duplicate tool_end / done replay
+    ids = appendUniqueOrderId(ids, null);
+    expect(ids).toEqual(['ord-1']);
+
+    ids = appendUniqueOrderId(ids, 'ord-2');
+    expect(ids).toEqual(['ord-1', 'ord-2']);
+
+    ids = removeOrderId(ids, 'ord-1');
+    ids = removeOrderId(ids, 'ord-missing');
+    expect(ids).toEqual(['ord-2']);
+
+    // Switching or starting a new conversation resets state to [].
+    ids = [];
+    expect(ids).toEqual([]);
+  });
+});
+
+describe('Pending confirmation hydration helper', () => {
+  it('returns only required, unexpired pending-confirmation summaries', () => {
+    const now = Date.parse('2026-12-27T04:00:00.000Z');
+    const valid = {
+      required: true,
+      requiresHighValue: false,
+      totalInr: 450,
+      expiresAt: '2026-12-27T04:05:00.000Z',
+    };
+    expect(normalizeActivePendingConfirmation(valid, now)).toEqual(valid);
+    expect(normalizeActivePendingConfirmation(null, now)).toBeNull();
+    expect(normalizeActivePendingConfirmation(undefined, now)).toBeNull();
+    expect(normalizeActivePendingConfirmation({ ...valid, required: false }, now)).toBeNull();
+    expect(
+      normalizeActivePendingConfirmation({ ...valid, expiresAt: '2026-12-27T03:59:59.000Z' }, now),
+    ).toBeNull();
+    expect(
+      normalizeActivePendingConfirmation({ ...valid, expiresAt: 'invalid-date' }, now),
+    ).toBeNull();
   });
 });

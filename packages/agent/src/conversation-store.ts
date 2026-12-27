@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { Prisma, type PrismaClient } from '@twiggy/database';
 import {
   AgentError,
   type ConversationMessage,
   type PendingConfirmationState,
+  type PendingConfirmationSummary,
   type ToolTraceEntry,
 } from './types.js';
 
@@ -47,6 +49,7 @@ export interface ConversationStore {
     title: string | null;
     createdAt: Date;
     updatedAt: Date;
+    pendingConfirmation: PendingConfirmationSummary | null;
     messages: Array<{
       id: string;
       role: string;
@@ -65,6 +68,54 @@ const EMPTY_PENDING: PendingConfirmationState = {
   highValueWarned: false,
   expiresAt: null,
 };
+
+function hashConfirmationToken(token: string): string {
+  return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+async function resolveSafePendingSummary(
+  prisma: PrismaClient,
+  userId: string,
+  conv: {
+    pendingConfirmationId: string | null;
+    pendingConfirmationExpiresAt: Date | null;
+  },
+): Promise<PendingConfirmationSummary | null> {
+  if (!conv.pendingConfirmationId) return null;
+
+  const now = new Date();
+  if (!conv.pendingConfirmationExpiresAt || conv.pendingConfirmationExpiresAt <= now) {
+    return null;
+  }
+
+  const tokenHash = hashConfirmationToken(conv.pendingConfirmationId);
+  const confirmation = await prisma.orderConfirmation.findFirst({
+    where: {
+      tokenHash,
+      userId,
+      status: 'PENDING',
+      usedAt: null,
+      revokedAt: null,
+      expiresAt: { gt: now },
+    },
+    select: {
+      totalInrSnapshot: true,
+      requiresExtraConfirmation: true,
+      expiresAt: true,
+    },
+  });
+
+  if (!confirmation) {
+    return null;
+  }
+
+  return {
+    required: true,
+    requiresHighValue: confirmation.requiresExtraConfirmation,
+    totalInr: confirmation.totalInrSnapshot,
+    expiresAt: confirmation.expiresAt.toISOString(),
+  };
+}
 
 export function createPrismaConversationStore(prisma: PrismaClient): ConversationStore {
   return {
@@ -95,17 +146,52 @@ export function createPrismaConversationStore(prisma: PrismaClient): Conversatio
         throw new AgentError(404, 'CONVERSATION_NOT_FOUND', 'Conversation was not found.');
       }
 
+      let pendingConfirmation: PendingConfirmationState = { ...EMPTY_PENDING };
+      if (existing.pendingConfirmationId) {
+        const now = new Date();
+        if (existing.pendingConfirmationExpiresAt && existing.pendingConfirmationExpiresAt <= now) {
+          // Preserve expired metadata so the agent can report CONFIRMATION_EXPIRED cleanly.
+          pendingConfirmation = {
+            confirmationId: existing.pendingConfirmationId,
+            totalInr: existing.pendingTotalInr,
+            requiresHighValue: existing.pendingRequiresHighValue,
+            highValueWarned: existing.pendingHighValueWarned,
+            expiresAt: existing.pendingConfirmationExpiresAt,
+          };
+        } else {
+          const tokenHash = hashConfirmationToken(existing.pendingConfirmationId);
+          const confirmation = await prisma.orderConfirmation.findFirst({
+            where: {
+              tokenHash,
+              userId,
+              status: 'PENDING',
+              usedAt: null,
+              revokedAt: null,
+              expiresAt: { gt: now },
+            },
+            select: {
+              totalInrSnapshot: true,
+              requiresExtraConfirmation: true,
+              expiresAt: true,
+            },
+          });
+          if (confirmation) {
+            pendingConfirmation = {
+              confirmationId: existing.pendingConfirmationId,
+              totalInr: confirmation.totalInrSnapshot,
+              requiresHighValue: confirmation.requiresExtraConfirmation,
+              highValueWarned: existing.pendingHighValueWarned,
+              expiresAt: confirmation.expiresAt,
+            };
+          }
+        }
+      }
+
       return {
         id: existing.id,
         userId: existing.userId,
         title: existing.title,
-        pendingConfirmation: {
-          confirmationId: existing.pendingConfirmationId,
-          totalInr: existing.pendingTotalInr,
-          requiresHighValue: existing.pendingRequiresHighValue,
-          highValueWarned: existing.pendingHighValueWarned,
-          expiresAt: existing.pendingConfirmationExpiresAt,
-        },
+        pendingConfirmation,
         messages: existing.messages.map((m) => ({
           role: m.role === 'assistant' ? 'assistant' : 'user',
           content: m.content,
@@ -196,11 +282,14 @@ export function createPrismaConversationStore(prisma: PrismaClient): Conversatio
         throw new AgentError(404, 'CONVERSATION_NOT_FOUND', 'Conversation was not found.');
       }
 
+      const pendingConfirmation = await resolveSafePendingSummary(prisma, userId, conv);
+
       return {
         id: conv.id,
         title: conv.title,
         createdAt: conv.createdAt,
         updatedAt: conv.updatedAt,
+        pendingConfirmation,
         messages: conv.messages.map((m) => ({
           id: m.id,
           role: m.role,

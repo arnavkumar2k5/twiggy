@@ -13,11 +13,15 @@ export {
 export { connectToTwiggyMcp, type ConnectMcpOptions } from './mcp-client.js';
 export { buildGenieSystemInstruction } from './prompt.js';
 export {
+  extractExplicitCoordinatesFromMessage,
   isExplicitHighValueConfirmation,
   isExplicitOrderConfirmation,
+  isValidCoordinates,
   redactSensitiveRecord,
+  sanitizePreviewOrderArgs,
   sanitizeText,
   summarizeToolResult,
+  type DeliveryCoordinates,
 } from './safety.js';
 export { mapMcpToolsToGeminiDeclarations } from './schema-mapper.js';
 export {

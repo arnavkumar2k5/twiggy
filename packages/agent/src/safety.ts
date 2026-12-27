@@ -10,6 +10,105 @@ const STRONG_CONFIRM_ACTION_PATTERN =
 const HIGH_VALUE_REFERENCE_PATTERN =
   /\b(yes|confirm|approved?|accept|agree|understand|high[\s-]?value|above|over|₹|rs\.?|inr|2,?000|total|amount|place\s+(?:the|my)?\s*order|go\s+ahead|proceed)\b/i;
 
+const CURRENCY_PREFIX_PATTERN = /(?:₹|\brs\.?|\binr)\s*$/i;
+const LABELED_LAT_PATTERN = /\b(?:lat|latitude)\s*[:=]?\s*(-?\d{1,2}(?:\.\d+)?)\b/i;
+const LABELED_LNG_PATTERN = /\b(?:lng|lon|long|longitude)\s*[:=]?\s*(-?\d{1,3}(?:\.\d+)?)\b/i;
+const UNLABELED_COORD_PAIR_PATTERN =
+  /(?<![\d.])(-?\d{1,2}\.\d{2,})\s*,\s*(-?\d{1,3}\.\d{2,})(?!\d|\.)/g;
+
+export interface DeliveryCoordinates {
+  deliveryLat: number;
+  deliveryLng: number;
+}
+
+export function isValidCoordinates(lat: unknown, lng: unknown): lat is number {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180
+  );
+}
+
+/**
+ * Extracts explicit delivery coordinates supplied by the user in their current message.
+ * Requires either explicit lat/lng labels or a decimal coordinate pair outside currency contexts.
+ */
+export function extractExplicitCoordinatesFromMessage(message: string): DeliveryCoordinates | null {
+  const latMatch = LABELED_LAT_PATTERN.exec(message);
+  const lngMatch = LABELED_LNG_PATTERN.exec(message);
+  if (latMatch?.[1] !== undefined && lngMatch?.[1] !== undefined) {
+    const lat = Number.parseFloat(latMatch[1]);
+    const lng = Number.parseFloat(lngMatch[1]);
+    if (isValidCoordinates(lat, lng)) {
+      return { deliveryLat: lat, deliveryLng: lng };
+    }
+    return null;
+  }
+
+  UNLABELED_COORD_PAIR_PATTERN.lastIndex = 0;
+  let pairMatch: RegExpExecArray | null;
+  while ((pairMatch = UNLABELED_COORD_PAIR_PATTERN.exec(message)) !== null) {
+    const prefix = message.slice(Math.max(0, pairMatch.index - 8), pairMatch.index);
+    if (CURRENCY_PREFIX_PATTERN.test(prefix)) {
+      continue;
+    }
+    const lat = Number.parseFloat(pairMatch[1]!);
+    const lng = Number.parseFloat(pairMatch[2]!);
+    if (isValidCoordinates(lat, lng)) {
+      return { deliveryLat: lat, deliveryLng: lng };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Prevents hallucinated delivery coordinates on preview_order tool calls.
+ * - Accepts valid coordinates explicitly supplied in the user's current message.
+ * - Otherwise preserves valid authenticated profile coordinates when coordinates are provided.
+ * - Otherwise removes deliveryLat and deliveryLng so the backend uses its documented fallback.
+ */
+export function sanitizePreviewOrderArgs(
+  rawArgs: Record<string, unknown>,
+  profile: { deliveryLat: number | null; deliveryLng: number | null },
+  userMessage: string,
+): {
+  args: Record<string, unknown>;
+  coordinatesAction: 'none' | 'stripped' | 'profile' | 'explicit';
+} {
+  const args: Record<string, unknown> = { ...rawArgs };
+  const hasModelCoords =
+    (args.deliveryLat !== undefined && args.deliveryLat !== null) ||
+    (args.deliveryLng !== undefined && args.deliveryLng !== null);
+
+  const explicitCoords = extractExplicitCoordinatesFromMessage(userMessage);
+  if (explicitCoords) {
+    args.deliveryLat = explicitCoords.deliveryLat;
+    args.deliveryLng = explicitCoords.deliveryLng;
+    return { args, coordinatesAction: 'explicit' };
+  }
+
+  if (isValidCoordinates(profile.deliveryLat, profile.deliveryLng)) {
+    if (hasModelCoords) {
+      args.deliveryLat = profile.deliveryLat;
+      args.deliveryLng = profile.deliveryLng;
+      return { args, coordinatesAction: 'profile' };
+    }
+    delete args.deliveryLat;
+    delete args.deliveryLng;
+    return { args, coordinatesAction: 'none' };
+  }
+
+  delete args.deliveryLat;
+  delete args.deliveryLng;
+  return { args, coordinatesAction: hasModelCoords ? 'stripped' : 'none' };
+}
+
 const JWT_PATTERN = /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
 const GOOGLE_API_KEY_PATTERN = /AIza[0-9A-Za-z_-]{20,}/g;
 const BEARER_PATTERN = /Bearer\s+[A-Za-z0-9._-]+/gi;

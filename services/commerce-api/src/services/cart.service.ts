@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@twiggy/database';
 import { MAX_CART_ITEM_QUANTITY } from '@twiggy/shared';
 import { ApiError } from '../errors.js';
+import { hashToken } from '../utils/crypto.js';
 import { assertDishAllowedForProfile, type DietaryProfile } from '../utils/dietary.js';
 import { computeOrderTotals } from '../utils/pricing.js';
 
@@ -34,6 +35,79 @@ async function revokePendingConfirmationsForCart(
     data: {
       status: 'REVOKED',
       revokedAt: new Date(),
+    },
+  });
+
+  // Synchronise agent conversations belonging to this user whose stored pending
+  // confirmation token hashes to a non-PENDING confirmation for this exact cart.
+  const userConversations = await tx.agentConversation.findMany({
+    where: {
+      userId,
+      pendingConfirmationId: { not: null },
+    },
+    select: {
+      id: true,
+      pendingConfirmationId: true,
+    },
+  });
+
+  if (userConversations.length === 0) {
+    return;
+  }
+
+  const hashedByConversationId = new Map<string, string>();
+  const tokenHashes: string[] = [];
+  for (const conv of userConversations) {
+    if (typeof conv.pendingConfirmationId === 'string' && conv.pendingConfirmationId.length > 0) {
+      const tokenHash = hashToken(conv.pendingConfirmationId);
+      hashedByConversationId.set(conv.id, tokenHash);
+      tokenHashes.push(tokenHash);
+    }
+  }
+
+  if (tokenHashes.length === 0) {
+    return;
+  }
+
+  const invalidatedConfirmations = await tx.orderConfirmation.findMany({
+    where: {
+      cartId,
+      userId,
+      tokenHash: { in: tokenHashes },
+      status: { not: 'PENDING' },
+    },
+    select: {
+      tokenHash: true,
+    },
+  });
+
+  if (invalidatedConfirmations.length === 0) {
+    return;
+  }
+
+  const invalidatedHashes = new Set(invalidatedConfirmations.map((c) => c.tokenHash));
+  const conversationIdsToClear = userConversations
+    .filter((conv) => {
+      const tokenHash = hashedByConversationId.get(conv.id);
+      return tokenHash !== undefined && invalidatedHashes.has(tokenHash);
+    })
+    .map((conv) => conv.id);
+
+  if (conversationIdsToClear.length === 0) {
+    return;
+  }
+
+  await tx.agentConversation.updateMany({
+    where: {
+      id: { in: conversationIdsToClear },
+      userId,
+    },
+    data: {
+      pendingConfirmationId: null,
+      pendingTotalInr: null,
+      pendingRequiresHighValue: false,
+      pendingHighValueWarned: false,
+      pendingConfirmationExpiresAt: null,
     },
   });
 }

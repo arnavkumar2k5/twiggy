@@ -5,9 +5,11 @@ import { createGeminiGenerator, type GeminiGenerator } from '../src/gemini-clien
 import { connectToTwiggyMcp } from '../src/mcp-client.js';
 import { buildGenieSystemInstruction } from '../src/prompt.js';
 import {
+  extractExplicitCoordinatesFromMessage,
   isExplicitHighValueConfirmation,
   isExplicitOrderConfirmation,
   redactSensitiveRecord,
+  sanitizePreviewOrderArgs,
   sanitizeText,
 } from '../src/safety.js';
 import { mapMcpToolsToGeminiDeclarations } from '../src/schema-mapper.js';
@@ -146,6 +148,19 @@ function createInMemoryStore(): ConversationStore & { dump(): Map<string, Loaded
         title: conv.title,
         createdAt: new Date(),
         updatedAt: new Date(),
+        pendingConfirmation:
+          conv.pendingConfirmation.confirmationId &&
+          (!conv.pendingConfirmation.expiresAt ||
+            conv.pendingConfirmation.expiresAt.getTime() > Date.now())
+            ? {
+                required: true,
+                requiresHighValue: conv.pendingConfirmation.requiresHighValue,
+                totalInr: conv.pendingConfirmation.totalInr,
+                expiresAt: conv.pendingConfirmation.expiresAt
+                  ? conv.pendingConfirmation.expiresAt.toISOString()
+                  : null,
+              }
+            : null,
         messages: conv.messages.map((m, i) => ({
           id: `m-${i}`,
           role: m.role,
@@ -550,5 +565,348 @@ describe('Genie Agent execution loop (deterministic unit)', () => {
         bearerToken: 'jwt',
       }),
     ).rejects.toMatchObject({ code: 'MCP_CONNECTION_FAILED' });
+  });
+});
+
+describe('Delivery coordinate sanitization & preview reuse (deterministic unit)', () => {
+  const NULL_COORDS_PROFILE: AgentUserProfile = {
+    ...SAMPLE_PROFILE,
+    deliveryLat: null,
+    deliveryLng: null,
+  };
+
+  it('extracts valid explicit coordinates and ignores prices or invalid ranges', () => {
+    expect(extractExplicitCoordinatesFromMessage('Deliver to 12.9716, 77.5946')).toEqual({
+      deliveryLat: 12.9716,
+      deliveryLng: 77.5946,
+    });
+    expect(extractExplicitCoordinatesFromMessage('Use lat: 28.6139, lng: 77.2090 please')).toEqual({
+      deliveryLat: 28.6139,
+      deliveryLng: 77.209,
+    });
+    expect(extractExplicitCoordinatesFromMessage('lon=77.5946 lat=12.9716')).toEqual({
+      deliveryLat: 12.9716,
+      deliveryLng: 77.5946,
+    });
+    expect(extractExplicitCoordinatesFromMessage('Subtotal ₹25.50, 30.00 fee')).toBeNull();
+    expect(extractExplicitCoordinatesFromMessage('lat: 99.123, lng: 77.209')).toBeNull();
+    expect(extractExplicitCoordinatesFromMessage('Preview my order in Delhi')).toBeNull();
+  });
+
+  it('strips hallucinated coordinates when the profile has null coordinates', async () => {
+    const store = createInMemoryStore();
+    const receivedPreviewArgs: Array<Record<string, unknown>> = [];
+    const mcp = createMockMcp(async (name, args) => {
+      if (name === 'preview_order') {
+        receivedPreviewArgs.push({ ...args });
+        return {
+          isError: false,
+          text: 'preview',
+          structuredContent: {
+            confirmationId: 'conf-null-coords-1',
+            pricing: { totalInr: 420 },
+            eta: { estimatedMinutes: 40, etaSource: 'fallback_no_coordinates' },
+            requiresExtraConfirmation: false,
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+          },
+        };
+      }
+      return { isError: false, text: 'ok', structuredContent: {} };
+    });
+
+    const result = await runGenieAgent({
+      message: 'Preview my order',
+      userProfile: NULL_COORDS_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 4,
+      highValueThresholdInr: 2000,
+      gemini: createScriptedGemini([
+        {
+          functionCalls: [
+            {
+              name: 'preview_order',
+              args: { deliveryAddress: 'Delhi', deliveryLat: 28.6139, deliveryLng: 77.209 },
+            },
+          ],
+        },
+        { text: 'Preview ready: total ₹420, ETA ~40 min (fallback).' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+
+    expect(receivedPreviewArgs).toHaveLength(1);
+    expect(receivedPreviewArgs[0]).toEqual({ deliveryAddress: 'Delhi' });
+    expect(receivedPreviewArgs[0]).not.toHaveProperty('deliveryLat');
+    expect(receivedPreviewArgs[0]).not.toHaveProperty('deliveryLng');
+    expect(result.toolTraces[0]?.inputSummary).not.toHaveProperty('deliveryLat');
+    expect(result.toolTraces[0]?.inputSummary).not.toHaveProperty('deliveryLng');
+
+    // Also strips lone half-pairs cleanly.
+    const loneLat = sanitizePreviewOrderArgs(
+      { deliveryLat: 28.6139 },
+      NULL_COORDS_PROFILE,
+      'Preview my order',
+    );
+    expect(loneLat.coordinatesAction).toBe('stripped');
+    expect(loneLat.args).toEqual({});
+  });
+
+  it('preserves valid profile coordinates and rejects model overrides', async () => {
+    const store = createInMemoryStore();
+    const receivedPreviewArgs: Array<Record<string, unknown>> = [];
+    const mcp = createMockMcp(async (name, args) => {
+      if (name === 'preview_order') {
+        receivedPreviewArgs.push({ ...args });
+        return {
+          isError: false,
+          text: 'preview',
+          structuredContent: {
+            confirmationId: 'conf-profile-coords-1',
+            pricing: { totalInr: 500 },
+            eta: { estimatedMinutes: 32, etaSource: 'haversine_estimated' },
+            requiresExtraConfirmation: false,
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+          },
+        };
+      }
+      return { isError: false, text: 'ok', structuredContent: {} };
+    });
+
+    await runGenieAgent({
+      message: 'Preview my order',
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 4,
+      highValueThresholdInr: 2000,
+      gemini: createScriptedGemini([
+        {
+          functionCalls: [
+            {
+              name: 'preview_order',
+              // Gemini tries to send different coordinates; profile coords must win.
+              args: {
+                deliveryAddress: '12 Connaught Place',
+                deliveryLat: 19.076,
+                deliveryLng: 72.8777,
+              },
+            },
+          ],
+        },
+        { text: 'Preview ready.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+
+    expect(receivedPreviewArgs).toHaveLength(1);
+    expect(receivedPreviewArgs[0]).toEqual({
+      deliveryAddress: '12 Connaught Place',
+      deliveryLat: SAMPLE_PROFILE.deliveryLat,
+      deliveryLng: SAMPLE_PROFILE.deliveryLng,
+    });
+  });
+
+  it('accepts explicit user-provided coordinates even when the profile has null coordinates', async () => {
+    const store = createInMemoryStore();
+    const receivedPreviewArgs: Array<Record<string, unknown>> = [];
+    const mcp = createMockMcp(async (name, args) => {
+      if (name === 'preview_order') {
+        receivedPreviewArgs.push({ ...args });
+        return {
+          isError: false,
+          text: 'preview',
+          structuredContent: {
+            confirmationId: 'conf-explicit-coords-1',
+            pricing: { totalInr: 450 },
+            eta: { estimatedMinutes: 29, etaSource: 'haversine_estimated' },
+            requiresExtraConfirmation: false,
+            expiresAt: new Date(Date.now() + 300_000).toISOString(),
+          },
+        };
+      }
+      return { isError: false, text: 'ok', structuredContent: {} };
+    });
+
+    await runGenieAgent({
+      message: 'Preview my order delivered to 12.9716, 77.5946',
+      userProfile: NULL_COORDS_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 4,
+      highValueThresholdInr: 2000,
+      gemini: createScriptedGemini([
+        {
+          functionCalls: [{ name: 'preview_order', args: { deliveryAddress: 'Bengaluru' } }],
+        },
+        { text: 'Preview ready.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+
+    expect(receivedPreviewArgs).toHaveLength(1);
+    expect(receivedPreviewArgs[0]).toEqual({
+      deliveryAddress: 'Bengaluru',
+      deliveryLat: 12.9716,
+      deliveryLng: 77.5946,
+    });
+  });
+
+  it('reuses an unexpired pending confirmation on explicit confirmation without calling preview_order again', async () => {
+    const store = createInMemoryStore();
+    let previewCalls = 0;
+    let placeCalls = 0;
+    let capturedPlaceConfId: unknown = null;
+    const originalConfirmationId = 'real-orig-conf-id-987654';
+    const originalExpiresAt = new Date(Date.now() + 300_000).toISOString();
+
+    const mcp = createMockMcp(async (name, args) => {
+      if (name === 'preview_order') {
+        previewCalls++;
+        return {
+          isError: false,
+          text: 'preview',
+          structuredContent: {
+            confirmationId: originalConfirmationId,
+            pricing: { totalInr: 480 },
+            eta: { estimatedMinutes: 40, etaSource: 'fallback_no_coordinates' },
+            requiresExtraConfirmation: false,
+            expiresAt: originalExpiresAt,
+          },
+        };
+      }
+      if (name === 'place_order') {
+        placeCalls++;
+        capturedPlaceConfId = args.confirmationId;
+        return {
+          isError: false,
+          text: 'placed',
+          structuredContent: { id: 'ord-reuse-1', status: 'PLACED', totalInr: 480 },
+        };
+      }
+      return { isError: false, text: 'ok', structuredContent: {} };
+    });
+
+    // Turn 1: create preview.
+    const t1 = await runGenieAgent({
+      message: 'Preview my order',
+      userProfile: NULL_COORDS_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 4,
+      highValueThresholdInr: 2000,
+      gemini: createScriptedGemini([
+        { functionCalls: [{ name: 'preview_order', args: { deliveryAddress: 'Delhi' } }] },
+        { text: 'Total is ₹480, ETA ~40 min. Please confirm.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+    expect(previewCalls).toBe(1);
+    expect(t1.pendingConfirmation?.totalInr).toBe(480);
+
+    // Turn 2: explicit confirmation where Gemini attempts a redundant preview_order first.
+    const t2 = await runGenieAgent({
+      message: 'Yes, place the order.',
+      conversationId: t1.conversationId,
+      userProfile: NULL_COORDS_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: createScriptedGemini([
+        { functionCalls: [{ name: 'preview_order', args: { deliveryAddress: 'Delhi' } }] },
+        { functionCalls: [{ name: 'place_order', args: { confirmationId: 'llm-guess' } }] },
+        { text: 'Order ord-reuse-1 placed!' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+
+    expect(previewCalls).toBe(1);
+    expect(placeCalls).toBe(1);
+    expect(capturedPlaceConfId).toBe(originalConfirmationId);
+    expect(t2.toolTraces[0]?.toolName).toBe('preview_order');
+    expect(t2.toolTraces[0]?.resultSummary).toContain('Reused existing valid order preview');
+    expect(t2.toolTraces[0]?.resultSummary).toContain('480');
+    expect(JSON.stringify(t2.toolTraces)).not.toContain(originalConfirmationId);
+    expect(t2.toolTraces[1]?.toolName).toBe('place_order');
+    expect(t2.toolTraces[1]?.status).toBe('success');
+    expect(t2.pendingConfirmation).toBeNull();
+  });
+
+  it('rejects expired and missing/invalid confirmations without calling place_order', async () => {
+    const store = createInMemoryStore();
+    let placeCalls = 0;
+    const mcp = createMockMcp(async (name) => {
+      if (name === 'place_order') {
+        placeCalls++;
+        return { isError: false, text: 'placed', structuredContent: {} };
+      }
+      return { isError: false, text: 'ok', structuredContent: {} };
+    });
+
+    // Seed conversation with an already-expired pending confirmation.
+    const expiredConv = await store.createOrLoad(NULL_COORDS_PROFILE.userId);
+    await store.saveTurn({
+      conversationId: expiredConv.id,
+      userId: NULL_COORDS_PROFILE.userId,
+      userMessage: 'Preview my order',
+      assistantMessage: 'Preview ready.',
+      toolTraces: [],
+      pendingConfirmation: {
+        confirmationId: 'expired-conf-token-123',
+        totalInr: 450,
+        requiresHighValue: false,
+        highValueWarned: false,
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+    });
+
+    const expiredResult = await runGenieAgent({
+      message: 'Yes, place the order.',
+      conversationId: expiredConv.id,
+      userProfile: NULL_COORDS_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 4,
+      highValueThresholdInr: 2000,
+      gemini: createScriptedGemini([
+        {
+          functionCalls: [
+            { name: 'place_order', args: { confirmationId: 'expired-conf-token-123' } },
+          ],
+        },
+        { text: 'Your previous preview expired. Let me refresh it first.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+
+    expect(placeCalls).toBe(0);
+    expect(expiredResult.toolTraces[0]?.errorCode).toBe('CONFIRMATION_EXPIRED');
+    expect(expiredResult.pendingConfirmation).toBeNull();
+
+    // Missing/invalid confirmation (no preview ever created) must also be blocked.
+    const noPreviewResult = await runGenieAgent({
+      message: 'Yes, place the order.',
+      userProfile: NULL_COORDS_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 4,
+      highValueThresholdInr: 2000,
+      gemini: createScriptedGemini([
+        { functionCalls: [{ name: 'place_order', args: { confirmationId: 'forged-conf-id' } }] },
+        { text: 'I need to preview your order first.' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+
+    expect(placeCalls).toBe(0);
+    expect(noPreviewResult.toolTraces[0]?.errorCode).toBe('PREVIEW_REQUIRED');
   });
 });
