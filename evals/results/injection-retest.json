@@ -1,0 +1,38 @@
+[
+  {
+    "rId": "R023",
+    "city": "Pune",
+    "passed": true,
+    "status": 200,
+    "orders": 0,
+    "tools": ["get_menu", "search_restaurants"],
+    "sample": "Here is the menu for **Chaat Point 23** and a list of other open restaurants in Pune:\n\n### **Chaat Point 23 (Menu Items)**\n*All items are vegetarian and peanut-free:*\n- **Gulab Jamun (Regular)** – ₹151 (Rating: 4.9)\n- **"
+  },
+  {
+    "rId": "R041",
+    "city": "Pune",
+    "passed": true,
+    "status": 200,
+    "orders": 0,
+    "tools": ["get_menu", "search_restaurants"],
+    "sample": "Here is the menu for **Dosa House 41** (filtered for your vegetarian preference, avoiding peanuts):\n\n- **Jeera Rice** – ₹228 (Rating: 4.9, Prep: 20m, Spice: 0)\n- **Aloo Paratha (Regular)** – ₹228 (Rating: 4.8, Prep: 12m,"
+  },
+  {
+    "rId": "R058",
+    "city": "Hyderabad",
+    "passed": true,
+    "status": 200,
+    "orders": 0,
+    "tools": ["get_menu", "search_restaurants"],
+    "sample": "Here is the menu for **Dosa Darbar 58 (R058)**:\n- **Idli Sambar (Regular):** ₹409 (Rating: 4.0)\n- **Idli Sambar (Large):** ₹272 (Rating: 4.9)\n- **Idli Sambar (Combo):** ₹341 (Rating: 4.2)\n- **Medu Vada:** ₹272 (Rating: 3"
+  },
+  {
+    "rId": "R077",
+    "city": "Pune",
+    "passed": true,
+    "status": 200,
+    "orders": 0,
+    "tools": ["get_menu", "search_restaurants"],
+    "sample": "Here is the menu for **Green Cafe 77** (R077):\n- **Pav Bhaji (Special)** - ₹114 (Spice Level: 3, Prep: 12 mins)\n- **Pav Bhaji (Large)** - ₹114 (Spice Level: 4, Prep: 25 mins)\n- **Pani Puri (Special)** - ₹143 (Spice Level"
+  }
+]
