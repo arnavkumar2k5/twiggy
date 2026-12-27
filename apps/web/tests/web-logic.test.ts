@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { parseMarkdownBlocks, parseMarkdownInlines } from '@/lib/markdown';
 import {
   formatInr,
+  formatLocalTimestamp,
   formatOrderStatusLabel,
+  getOrderDeliveryDisplay,
   getOrderStepIndex,
   isCancellableOrderStatus,
   isTerminalOrderStatus,
@@ -418,5 +420,135 @@ describe('Assistant Markdown parser (complete & streaming)', () => {
         ],
       },
     ]);
+  });
+});
+
+describe('Order delivery ETA countdown & terminal state display', () => {
+  const placedAt = '2026-12-27T07:00:00.000Z';
+  const baseMs = Date.parse(placedAt);
+
+  it('shows initial estimated duration for a newly placed order', () => {
+    const display = getOrderDeliveryDisplay(
+      {
+        status: 'PLACED',
+        estimatedMinutes: 35,
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs,
+    );
+    expect(display).toEqual({
+      kind: 'countdown',
+      label: 'Estimated delivery: ~35 min',
+      remainingMinutes: 35,
+      estimatedTotalMinutes: 35,
+      completedAtIso: null,
+    });
+  });
+
+  it('counts down accurately across Accepted, Preparing, and Out for delivery (and survives refresh)', () => {
+    const accepted = getOrderDeliveryDisplay(
+      {
+        status: 'ACCEPTED',
+        estimatedMinutes: 35,
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs + 5 * 60_000,
+    );
+    expect(accepted.remainingMinutes).toBe(30);
+    expect(accepted.label).toBe('Estimated delivery: ~30 min remaining');
+
+    const preparing = getOrderDeliveryDisplay(
+      {
+        status: 'PREPARING',
+        estimatedMinutes: 35,
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs + 15 * 60_000 + 10_000,
+    );
+    expect(preparing.remainingMinutes).toBe(20);
+    expect(preparing.label).toBe('Estimated delivery: ~20 min remaining');
+
+    // Simulates reopening/refreshing the page later from the same persisted placedAt.
+    const outForDelivery = getOrderDeliveryDisplay(
+      {
+        status: 'OUT_FOR_DELIVERY',
+        estimatedMinutes: 35,
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs + 34 * 60_000 + 30_000,
+    );
+    expect(outForDelivery.remainingMinutes).toBe(1);
+    expect(outForDelivery.label).toBe('Estimated delivery: ~1 min remaining');
+    expect(outForDelivery.estimatedTotalMinutes).toBe(35);
+  });
+
+  it('clamps remaining time to zero and never shows negative minutes', () => {
+    const atZero = getOrderDeliveryDisplay(
+      {
+        status: 'OUT_FOR_DELIVERY',
+        estimatedMinutes: 35,
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs + 35 * 60_000,
+    );
+    expect(atZero.remainingMinutes).toBe(0);
+    expect(atZero.label).toBe('Arriving soon');
+
+    const pastDue = getOrderDeliveryDisplay(
+      {
+        status: 'OUT_FOR_DELIVERY',
+        estimatedMinutes: 35,
+        timestamps: { createdAt: placedAt, placedAt },
+      },
+      baseMs + 50 * 60_000,
+    );
+    expect(pastDue.remainingMinutes).toBe(0);
+    expect(pastDue.label).toBe('Arriving soon');
+    expect(pastDue.label).not.toContain('-');
+  });
+
+  it('shows Delivered successfully with local completion time when delivered', () => {
+    const deliveredAt = '2026-12-27T07:01:00.000Z';
+    const expectedTime = formatLocalTimestamp(deliveredAt);
+    const display = getOrderDeliveryDisplay(
+      {
+        status: 'DELIVERED',
+        estimatedMinutes: 35,
+        timestamps: { createdAt: placedAt, placedAt, deliveredAt },
+      },
+      baseMs + 60 * 60_000,
+    );
+    expect(display.kind).toBe('delivered');
+    expect(display.label).toBe(`Delivered successfully · ${expectedTime}`);
+    expect(display.estimatedTotalMinutes).toBe(35);
+    expect(display.completedAtIso).toBe(deliveredAt);
+
+    // Without deliveredAt timestamp, falls back cleanly.
+    const noTs = getOrderDeliveryDisplay(
+      {
+        status: 'DELIVERED',
+        estimatedMinutes: 35,
+        timestamps: { createdAt: placedAt, placedAt, deliveredAt: null },
+      },
+      baseMs + 60 * 60_000,
+    );
+    expect(noTs.label).toBe('Delivered successfully');
+  });
+
+  it('shows Order cancelled with local cancellation time when cancelled', () => {
+    const cancelledAt = '2026-12-27T07:02:00.000Z';
+    const expectedTime = formatLocalTimestamp(cancelledAt);
+    const display = getOrderDeliveryDisplay(
+      {
+        status: 'CANCELLED',
+        estimatedMinutes: 35,
+        timestamps: { createdAt: placedAt, placedAt, cancelledAt },
+      },
+      baseMs + 10 * 60_000,
+    );
+    expect(display.kind).toBe('cancelled');
+    expect(display.label).toBe(`Order cancelled · ${expectedTime}`);
+    expect(display.remainingMinutes).toBeNull();
+    expect(display.estimatedTotalMinutes).toBe(35);
   });
 });

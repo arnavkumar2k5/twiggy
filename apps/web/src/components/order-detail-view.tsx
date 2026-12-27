@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { ArrowLeft, Clock, Loader2, RefreshCw } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Clock, Loader2, RefreshCw, XCircle } from 'lucide-react';
 import {
   formatInr,
   formatOrderStatusLabel,
+  getOrderDeliveryDisplay,
   isCancellableOrderStatus,
   isTerminalOrderStatus,
 } from '@/lib/order-status';
@@ -13,12 +14,14 @@ import type { OrderData } from '@/lib/types';
 import { OrderStepper } from './order-stepper';
 
 const POLL_INTERVAL_MS = 5000;
+const COUNTDOWN_TICK_MS = 60_000;
 
 export function OrderDetailView({ orderId }: { orderId: string }) {
   const [order, setOrder] = useState<OrderData | null>(null);
   const [loading, setLoading] = useState(true);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const fetchOrder = useCallback(async () => {
     try {
@@ -29,6 +32,7 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
         return;
       }
       setOrder(data);
+      setNowMs(Date.now());
       setError(null);
     } catch {
       setError('Could not load order.');
@@ -52,6 +56,19 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
     }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [orderStatus, fetchOrder]);
+
+  // Tick remaining ETA countdown every minute while the order is active.
+  useEffect(() => {
+    if (!orderStatus || isTerminalOrderStatus(orderStatus)) {
+      return;
+    }
+    const countdownTimer = setInterval(() => {
+      setNowMs(Date.now());
+    }, COUNTDOWN_TICK_MS);
+    return () => clearInterval(countdownTimer);
+  }, [orderStatus]);
+
+  const deliveryDisplay = order ? getOrderDeliveryDisplay(order, nowMs) : null;
 
   const handleCancel = async () => {
     if (!order) return;
@@ -137,10 +154,24 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
                 </span>
               </div>
 
-              {order.estimatedMinutes !== null && !isTerminalOrderStatus(order.status) && (
-                <div className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-canvas px-3 py-1.5 text-xs font-medium text-ink">
-                  <Clock className="h-3.5 w-3.5 text-brand" aria-hidden="true" />
-                  Estimated delivery: ~{order.estimatedMinutes} min
+              {deliveryDisplay && deliveryDisplay.kind !== 'unavailable' && (
+                <div
+                  className={`mt-4 inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium ${
+                    deliveryDisplay.kind === 'delivered'
+                      ? 'bg-safe-soft text-safe'
+                      : deliveryDisplay.kind === 'cancelled'
+                        ? 'bg-red-50 text-red-700'
+                        : 'bg-canvas text-ink'
+                  }`}
+                >
+                  {deliveryDisplay.kind === 'delivered' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  ) : deliveryDisplay.kind === 'cancelled' ? (
+                    <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Clock className="h-3.5 w-3.5 shrink-0 text-brand" aria-hidden="true" />
+                  )}
+                  <span>{deliveryDisplay.label}</span>
                 </div>
               )}
 
@@ -180,6 +211,13 @@ export function OrderDetailView({ orderId }: { orderId: string }) {
                   <span>Delivery address</span>
                   <span className="text-right text-ink">{order.deliveryAddress}</span>
                 </div>
+                {deliveryDisplay?.estimatedTotalMinutes !== null &&
+                  deliveryDisplay?.estimatedTotalMinutes !== undefined && (
+                    <div className="flex justify-between text-muted">
+                      <span>Original estimate</span>
+                      <span className="text-ink">~{deliveryDisplay.estimatedTotalMinutes} min</span>
+                    </div>
+                  )}
                 <div className="flex justify-between text-muted">
                   <span>Subtotal</span>
                   <span className="text-ink">{formatInr(order.subtotalInr)}</span>
