@@ -1,0 +1,203 @@
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
+import { ArrowLeft, Clock, Loader2, RefreshCw } from 'lucide-react';
+import {
+  formatInr,
+  formatOrderStatusLabel,
+  isCancellableOrderStatus,
+  isTerminalOrderStatus,
+} from '@/lib/order-status';
+import type { OrderData } from '@/lib/types';
+import { OrderStepper } from './order-stepper';
+
+const POLL_INTERVAL_MS = 5000;
+
+export function OrderDetailView({ orderId }: { orderId: string }) {
+  const [order, setOrder] = useState<OrderData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [cancelling, setCancelling] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const fetchOrder = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/orders/${orderId}`, { cache: 'no-store' });
+      const data = (await res.json()) as OrderData & { error?: { message: string } };
+      if (!res.ok) {
+        setError(data.error?.message ?? 'Could not load order.');
+        return;
+      }
+      setOrder(data);
+      setError(null);
+    } catch {
+      setError('Could not load order.');
+    } finally {
+      setLoading(false);
+    }
+  }, [orderId]);
+
+  useEffect(() => {
+    void fetchOrder();
+  }, [fetchOrder]);
+
+  // Poll strictly while the order is active; stop automatically at DELIVERED / CANCELLED.
+  useEffect(() => {
+    if (!order || isTerminalOrderStatus(order.status)) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void fetchOrder();
+    }, POLL_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [order, fetchOrder]);
+
+  const handleCancel = async () => {
+    if (!order) return;
+    setCancelling(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/orders/${order.id}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Cancelled by customer' }),
+      });
+      const data = (await res.json()) as OrderData & { error?: { message: string } };
+      if (!res.ok) {
+        setError(data.error?.message ?? 'Could not cancel order.');
+        return;
+      }
+      setOrder(data);
+    } catch {
+      setError('Could not cancel order.');
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  return (
+    <div className="min-h-dvh bg-canvas px-4 py-8">
+      <div className="mx-auto max-w-2xl">
+        <div className="mb-4 flex items-center justify-between gap-2">
+          <Link
+            href="/orders"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-ink"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            All orders
+          </Link>
+          {order && !isTerminalOrderStatus(order.status) && (
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-muted">
+              <RefreshCw className="h-3 w-3 animate-spin text-brand" aria-hidden="true" />
+              Auto-updating status
+            </span>
+          )}
+        </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700"
+          >
+            {error}
+          </div>
+        )}
+
+        {loading ? (
+          <div className="flex justify-center py-16 text-muted">
+            <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
+          </div>
+        ) : !order ? (
+          <div className="rounded-2xl border border-line bg-surface p-8 text-center text-sm text-muted">
+            Order not found.
+          </div>
+        ) : (
+          <div className="space-y-5">
+            <div className="rounded-2xl border border-line bg-surface p-6 shadow-card">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-4">
+                <div>
+                  <h1 className="text-xl font-semibold text-ink">
+                    {order.restaurant?.name ?? order.restaurantId}
+                  </h1>
+                  <p className="mt-0.5 text-xs text-muted">
+                    Order ID: <span className="font-mono">{order.id}</span>
+                  </p>
+                </div>
+                <span
+                  className={`rounded-full px-3 py-1 text-xs font-semibold ${
+                    order.status === 'DELIVERED'
+                      ? 'bg-safe-soft text-safe'
+                      : order.status === 'CANCELLED'
+                        ? 'bg-red-50 text-red-700'
+                        : 'bg-brand-soft text-brand'
+                  }`}
+                >
+                  {formatOrderStatusLabel(order.status)}
+                </span>
+              </div>
+
+              {order.estimatedMinutes !== null && !isTerminalOrderStatus(order.status) && (
+                <div className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-canvas px-3 py-1.5 text-xs font-medium text-ink">
+                  <Clock className="h-3.5 w-3.5 text-brand" aria-hidden="true" />
+                  Estimated delivery: ~{order.estimatedMinutes} min
+                </div>
+              )}
+
+              <div className="mt-6">
+                <OrderStepper status={order.status} cancellationReason={order.cancellationReason} />
+              </div>
+
+              {isCancellableOrderStatus(order.status) && (
+                <div className="mt-6 border-t border-line pt-4">
+                  <button
+                    type="button"
+                    onClick={() => void handleCancel()}
+                    disabled={cancelling}
+                    className="inline-flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 transition hover:bg-red-100 disabled:opacity-50"
+                  >
+                    {cancelling && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    Cancel order
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-2xl border border-line bg-surface p-6 shadow-card">
+              <h2 className="text-sm font-semibold text-ink">Order summary</h2>
+              <ul className="mt-3 divide-y divide-line text-sm">
+                {(order.items ?? []).map((item) => (
+                  <li key={item.id} className="flex justify-between py-2.5">
+                    <span className="text-ink">
+                      {item.quantity}× {item.dishName}
+                    </span>
+                    <span className="font-medium text-ink">{formatInr(item.lineTotalInr)}</span>
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-3 space-y-1.5 border-t border-line pt-3 text-xs">
+                <div className="flex justify-between text-muted">
+                  <span>Delivery address</span>
+                  <span className="text-right text-ink">{order.deliveryAddress}</span>
+                </div>
+                <div className="flex justify-between text-muted">
+                  <span>Subtotal</span>
+                  <span className="text-ink">{formatInr(order.subtotalInr)}</span>
+                </div>
+                <div className="flex justify-between text-muted">
+                  <span>Delivery fee</span>
+                  <span className="text-ink">
+                    {order.deliveryFeeInr === 0 ? 'FREE' : formatInr(order.deliveryFeeInr)}
+                  </span>
+                </div>
+                <div className="flex justify-between border-t border-line pt-2 text-sm font-semibold text-ink">
+                  <span>Total</span>
+                  <span>{formatInr(order.totalInr)}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
