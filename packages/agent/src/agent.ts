@@ -1,4 +1,5 @@
 import type { Content, Part } from '@google/genai';
+import { RESTAURANT_ID_PATTERN } from '@twiggy/shared';
 import type { ConversationStore } from './conversation-store.js';
 import type { GeminiGenerator } from './gemini-client.js';
 import { buildGenieSystemInstruction } from './prompt.js';
@@ -253,6 +254,21 @@ export async function runGenieAgent(options: RunGenieAgentOptions): Promise<Agen
             `Tool "${toolName}" is not available on the authenticated MCP server.`,
           );
           continue;
+        }
+
+        // Reject invalid restaurant IDs before invoking MCP so the model recovers cleanly
+        // by calling search_restaurants instead of sending names or guessed IDs.
+        if (toolName === 'get_menu') {
+          const restaurantId =
+            typeof rawArgs.restaurantId === 'string' ? rawArgs.restaurantId.trim() : '';
+          if (!RESTAURANT_ID_PATTERN.test(restaurantId)) {
+            recordError(
+              'INVALID_RESTAURANT_ID',
+              'Restaurant ID must match the exact R001-R120 format returned by search_restaurants. Call search_restaurants first and pass the exact id returned — never pass a restaurant name or guess an ID.',
+            );
+            continue;
+          }
+          rawArgs.restaurantId = restaurantId;
         }
 
         // Reuse an unexpired pending confirmation instead of issuing a redundant preview_order

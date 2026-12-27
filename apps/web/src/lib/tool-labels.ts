@@ -142,6 +142,99 @@ export function normalizeActivePendingConfirmation<
   return summary;
 }
 
+export type ToolWorkflowState = 'empty' | 'running' | 'completed' | 'recovered' | 'attention';
+
+export interface ToolTraceStatusSummary {
+  state: ToolWorkflowState;
+  totalSteps: number;
+  errorCount: number;
+  recoveredCount: number;
+  unrecoveredErrorCount: number;
+  headerText: string;
+}
+
+/**
+ * Computes the overall workflow status from a sequence of tool trace entries.
+ * An error is treated as recovered when a subsequent execution of the same tool succeeds;
+ * failed attempts remain in the trace list so users can inspect them when expanded.
+ */
+export function summarizeToolTraceStatus(
+  traces: ReadonlyArray<{ toolName: string; status: 'running' | 'success' | 'error' }>,
+): ToolTraceStatusSummary {
+  const totalSteps = traces.length;
+  if (totalSteps === 0) {
+    return {
+      state: 'empty',
+      totalSteps: 0,
+      errorCount: 0,
+      recoveredCount: 0,
+      unrecoveredErrorCount: 0,
+      headerText: '',
+    };
+  }
+
+  const activeTrace = traces.find((t) => t.status === 'running');
+  let errorCount = 0;
+  let unrecoveredErrorCount = 0;
+
+  for (let i = 0; i < traces.length; i++) {
+    const trace = traces[i]!;
+    if (trace.status !== 'error') continue;
+    errorCount++;
+    const recoveredLater = traces
+      .slice(i + 1)
+      .some((later) => later.toolName === trace.toolName && later.status === 'success');
+    if (!recoveredLater) {
+      unrecoveredErrorCount++;
+    }
+  }
+
+  const recoveredCount = errorCount - unrecoveredErrorCount;
+  const stepWord = totalSteps === 1 ? 'step' : 'steps';
+
+  if (activeTrace) {
+    return {
+      state: 'running',
+      totalSteps,
+      errorCount,
+      recoveredCount,
+      unrecoveredErrorCount,
+      headerText: getToolDisplayMeta(activeTrace.toolName).runningLabel,
+    };
+  }
+
+  if (unrecoveredErrorCount > 0) {
+    return {
+      state: 'attention',
+      totalSteps,
+      errorCount,
+      recoveredCount,
+      unrecoveredErrorCount,
+      headerText: `${totalSteps} ${stepWord} · attention needed`,
+    };
+  }
+
+  if (recoveredCount > 0) {
+    return {
+      state: 'recovered',
+      totalSteps,
+      errorCount,
+      recoveredCount,
+      unrecoveredErrorCount: 0,
+      headerText: `${totalSteps} ${stepWord} completed · ${recoveredCount} recovered`,
+    };
+  }
+
+  return {
+    state: 'completed',
+    totalSteps,
+    errorCount: 0,
+    recoveredCount: 0,
+    unrecoveredErrorCount: 0,
+    headerText: `${totalSteps} ${stepWord} completed`,
+  };
+}
+
 export function getToolDisplayMeta(toolName: string): ToolDisplayMeta {
   return (
     TOOL_DISPLAY_MAP[toolName] ?? {

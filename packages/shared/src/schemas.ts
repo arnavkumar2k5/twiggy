@@ -14,11 +14,17 @@ export const allergenSchema = z.enum(ALLERGENS);
 
 export const restaurantIdSchema = z
   .string()
-  .regex(RESTAURANT_ID_PATTERN, 'Restaurant ID must match R001-R120 format');
+  .regex(RESTAURANT_ID_PATTERN, 'Restaurant ID must match R001-R120 format')
+  .describe(
+    'Exact restaurant ID returned by search_restaurants (format R001-R120, e.g. R001). Never pass a restaurant name or guess an ID.',
+  );
 
 export const dishIdSchema = z
   .string()
-  .regex(DISH_ID_PATTERN, 'Dish ID must match D0001-D3000 format');
+  .regex(DISH_ID_PATTERN, 'Dish ID must match D0001-D3000 format')
+  .describe(
+    'Exact dish ID returned by get_menu (format D0001-D3000, e.g. D0001). Never pass a dish name or guess an ID.',
+  );
 
 export const datasetRestaurantSchema = z.object({
   id: restaurantIdSchema,

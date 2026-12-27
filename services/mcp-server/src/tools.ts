@@ -193,7 +193,7 @@ export function registerTwiggyTools(server: McpServer, deps: ToolRegistrationDep
     {
       title: 'Get Restaurant Menu',
       description:
-        "Retrieve a restaurant's menu filtered strictly to respect the authenticated user's dietary preference and allergen exclusions.",
+        "Retrieve a restaurant's menu filtered strictly to respect the authenticated user's dietary preference and allergen exclusions. Use the exact restaurantId (R001-R120) returned by search_restaurants; never pass a restaurant name or invent an ID.",
       inputSchema: getMenuSchema,
     },
     async (rawArgs) =>

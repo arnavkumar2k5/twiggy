@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parseMarkdownBlocks, parseMarkdownInlines } from '@/lib/markdown';
 import {
   formatInr,
   formatOrderStatusLabel,
@@ -16,6 +17,7 @@ import {
   getToolDisplayMeta,
   normalizeActivePendingConfirmation,
   removeOrderId,
+  summarizeToolTraceStatus,
   TOOL_DISPLAY_MAP,
 } from '@/lib/tool-labels';
 import type { StreamEvent } from '@/lib/types';
@@ -284,5 +286,137 @@ describe('Pending confirmation hydration helper', () => {
     expect(
       normalizeActivePendingConfirmation({ ...valid, expiresAt: 'invalid-date' }, now),
     ).toBeNull();
+  });
+});
+
+describe('Tool execution trace workflow status', () => {
+  it('shows completed with warning when an earlier tool error is recovered by a later retry', () => {
+    const recovered = summarizeToolTraceStatus([
+      { toolName: 'get_menu', status: 'error' },
+      { toolName: 'search_restaurants', status: 'success' },
+      { toolName: 'get_menu', status: 'success' },
+      { toolName: 'add_to_cart', status: 'success' },
+      { toolName: 'preview_order', status: 'success' },
+    ]);
+    expect(recovered).toEqual({
+      state: 'recovered',
+      totalSteps: 5,
+      errorCount: 1,
+      recoveredCount: 1,
+      unrecoveredErrorCount: 0,
+      headerText: '5 steps completed · 1 recovered',
+    });
+  });
+
+  it('shows attention needed when a failed workflow is not recovered', () => {
+    const failedOrder = summarizeToolTraceStatus([
+      { toolName: 'preview_order', status: 'success' },
+      { toolName: 'place_order', status: 'error' },
+    ]);
+    expect(failedOrder.state).toBe('attention');
+    expect(failedOrder.headerText).toBe('2 steps · attention needed');
+    expect(failedOrder.unrecoveredErrorCount).toBe(1);
+
+    // Different succeeding tool does not mark an add_to_cart failure as recovered.
+    const unrecoveredCart = summarizeToolTraceStatus([
+      { toolName: 'add_to_cart', status: 'error' },
+      { toolName: 'search_restaurants', status: 'success' },
+    ]);
+    expect(unrecoveredCart.state).toBe('attention');
+    expect(unrecoveredCart.unrecoveredErrorCount).toBe(1);
+
+    // Recovered once, then failed again at the end -> still attention needed.
+    const failedAgain = summarizeToolTraceStatus([
+      { toolName: 'get_menu', status: 'error' },
+      { toolName: 'get_menu', status: 'success' },
+      { toolName: 'get_menu', status: 'error' },
+    ]);
+    expect(failedAgain.state).toBe('attention');
+    expect(failedAgain.recoveredCount).toBe(1);
+    expect(failedAgain.unrecoveredErrorCount).toBe(1);
+  });
+
+  it('handles empty, running, and clean completed traces accurately', () => {
+    expect(summarizeToolTraceStatus([]).state).toBe('empty');
+    expect(
+      summarizeToolTraceStatus([{ toolName: 'search_restaurants', status: 'running' }]).state,
+    ).toBe('running');
+    expect(
+      summarizeToolTraceStatus([
+        { toolName: 'search_restaurants', status: 'success' },
+        { toolName: 'get_menu', status: 'success' },
+      ]),
+    ).toMatchObject({
+      state: 'completed',
+      headerText: '2 steps completed',
+    });
+  });
+});
+
+describe('Assistant Markdown parser (complete & streaming)', () => {
+  it('parses bold, italic, inline code, paragraphs, line breaks, and lists', () => {
+    const sample = [
+      'Try **Chaat Hub 1** (`R001`) for *mild* dishes.\nAvailable now.',
+      '',
+      '- **Pani Puri** — ₹120',
+      '- *Aloo Tikki* — ₹150',
+      '',
+      '1. Confirm cart',
+      '2. Call `preview_order`',
+    ].join('\n');
+
+    const blocks = parseMarkdownBlocks(sample);
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0]?.type).toBe('paragraph');
+    if (blocks[0]?.type === 'paragraph') {
+      expect(blocks[0].inlines).toEqual([
+        { type: 'text', value: 'Try ' },
+        { type: 'strong', children: [{ type: 'text', value: 'Chaat Hub 1' }] },
+        { type: 'text', value: ' (' },
+        { type: 'code', value: 'R001' },
+        { type: 'text', value: ') for ' },
+        { type: 'em', children: [{ type: 'text', value: 'mild' }] },
+        { type: 'text', value: ' dishes.' },
+        { type: 'break' },
+        { type: 'text', value: 'Available now.' },
+      ]);
+    }
+    expect(blocks[1]?.type).toBe('unordered_list');
+    if (blocks[1]?.type === 'unordered_list') {
+      expect(blocks[1].items).toHaveLength(2);
+    }
+    expect(blocks[2]?.type).toBe('ordered_list');
+    if (blocks[2]?.type === 'ordered_list') {
+      expect(blocks[2].start).toBe(1);
+      expect(blocks[2].items).toHaveLength(2);
+    }
+  });
+
+  it('preserves snake_case identifiers and keeps raw HTML as plain text', () => {
+    expect(parseMarkdownInlines('Use search_restaurants and get_menu')).toEqual([
+      { type: 'text', value: 'Use search_restaurants and get_menu' },
+    ]);
+    expect(parseMarkdownInlines('<script>alert(1)</script> **safe**')).toEqual([
+      { type: 'text', value: '<script>alert(1)</script> ' },
+      { type: 'strong', children: [{ type: 'text', value: 'safe' }] },
+    ]);
+  });
+
+  it('handles partial unclosed Markdown gracefully while streaming chunks', () => {
+    expect(parseMarkdownBlocks('I found **Chaat Hub')).toEqual([
+      {
+        type: 'paragraph',
+        inlines: [{ type: 'text', value: 'I found **Chaat Hub' }],
+      },
+    ]);
+    expect(parseMarkdownBlocks('I found **Chaat Hub 1**')).toEqual([
+      {
+        type: 'paragraph',
+        inlines: [
+          { type: 'text', value: 'I found ' },
+          { type: 'strong', children: [{ type: 'text', value: 'Chaat Hub 1' }] },
+        ],
+      },
+    ]);
   });
 });

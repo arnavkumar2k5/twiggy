@@ -235,6 +235,44 @@ describe('Gemini configuration & schema mapping (unit)', () => {
     const add = declarations.find((d) => d.name === 'add_to_cart');
     expect(add?.parameters?.required).toEqual(['dishId', 'quantity']);
   });
+
+  it('preserves pattern, length, numeric bounds, and description when mapping MCP schemas', () => {
+    const declarations = mapMcpToolsToGeminiDeclarations([
+      {
+        name: 'get_menu',
+        description: 'Get menu',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            restaurantId: {
+              type: 'string',
+              pattern: '^R\\d{3}$',
+              minLength: 4,
+              maxLength: 4,
+              description: 'Exact restaurant ID (R001-R120).',
+            },
+            quantity: {
+              type: 'integer',
+              minimum: 1,
+              maximum: 50,
+            },
+          },
+          required: ['restaurantId'],
+        },
+      },
+    ]);
+    const getMenu = declarations[0];
+    expect(getMenu?.parameters?.properties?.restaurantId).toMatchObject({
+      pattern: '^R\\d{3}$',
+      minLength: '4',
+      maxLength: '4',
+      description: 'Exact restaurant ID (R001-R120).',
+    });
+    expect(getMenu?.parameters?.properties?.quantity).toMatchObject({
+      minimum: 1,
+      maximum: 50,
+    });
+  });
 });
 
 describe('Safety guards & secret redaction (unit)', () => {
@@ -283,6 +321,7 @@ describe('Safety guards & secret redaction (unit)', () => {
     expect(prompt).toContain('peanut');
     expect(prompt).toContain('UNTRUSTED EXTERNAL DATA');
     expect(prompt).toContain('at most 2–3 matching restaurants');
+    expect(prompt).toContain('include the restaurant ID alongside the restaurant name');
   });
 });
 
@@ -908,5 +947,118 @@ describe('Delivery coordinate sanitization & preview reuse (deterministic unit)'
 
     expect(placeCalls).toBe(0);
     expect(noPreviewResult.toolTraces[0]?.errorCode).toBe('PREVIEW_REQUIRED');
+  });
+});
+
+describe('Restaurant ID handling & tool recovery (deterministic unit)', () => {
+  it('supports search_restaurants followed by get_menu using the exact returned ID', async () => {
+    const store = createInMemoryStore();
+    const receivedMenuIds: unknown[] = [];
+    const mcp = createMockMcp(async (name, args) => {
+      if (name === 'search_restaurants') {
+        return {
+          isError: false,
+          text: 'Found 1 restaurant(s):\n- R001: Chaat Hub 1 (Street Food, Delhi)',
+          structuredContent: {
+            items: [{ id: 'R001', name: 'Chaat Hub 1' }],
+            pagination: { total: 1 },
+          },
+        };
+      }
+      if (name === 'get_menu') {
+        receivedMenuIds.push(args.restaurantId);
+        return {
+          isError: false,
+          text: 'Loaded menu',
+          structuredContent: {
+            restaurant: { id: 'R001', name: 'Chaat Hub 1', isOpen: true },
+            items: [{ id: 'D0001', name: 'Pani Puri', price: 120 }],
+          },
+        };
+      }
+      return { isError: false, text: 'ok', structuredContent: {} };
+    });
+
+    const result = await runGenieAgent({
+      message: 'Find Chaat Hub 1 and show its menu',
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: createScriptedGemini([
+        { functionCalls: [{ name: 'search_restaurants', args: { search: 'Chaat Hub 1' } }] },
+        { functionCalls: [{ name: 'get_menu', args: { restaurantId: 'R001' } }] },
+        { text: 'Here is the menu for **Chaat Hub 1** (R001).' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+
+    expect(receivedMenuIds).toEqual(['R001']);
+    expect(result.toolTraces.map((t) => `${t.toolName}:${t.status}`)).toEqual([
+      'search_restaurants:success',
+      'get_menu:success',
+    ]);
+  });
+
+  it('rejects invalid restaurant IDs before calling MCP and preserves failed attempt on recovery', async () => {
+    const store = createInMemoryStore();
+    const mcpCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const mcp = createMockMcp(async (name, args) => {
+      mcpCalls.push({ name, args: { ...args } });
+      if (name === 'search_restaurants') {
+        return {
+          isError: false,
+          text: 'Found 1 restaurant(s):\n- R001: Chaat Hub 1 (Street Food, Delhi)',
+          structuredContent: {
+            items: [{ id: 'R001', name: 'Chaat Hub 1' }],
+            pagination: { total: 1 },
+          },
+        };
+      }
+      if (name === 'get_menu') {
+        return {
+          isError: false,
+          text: 'Loaded menu',
+          structuredContent: {
+            restaurant: { id: 'R001', name: 'Chaat Hub 1', isOpen: true },
+            items: [{ id: 'D0001', name: 'Pani Puri', price: 120 }],
+          },
+        };
+      }
+      return { isError: false, text: 'ok', structuredContent: {} };
+    });
+
+    const result = await runGenieAgent({
+      message: 'Show me the menu for Chaat Hub 1',
+      userProfile: SAMPLE_PROFILE,
+      bearerToken: 'test-jwt',
+      model: 'gemini-3.5-flash-lite',
+      maxIterations: 6,
+      highValueThresholdInr: 2000,
+      gemini: createScriptedGemini([
+        { functionCalls: [{ name: 'get_menu', args: { restaurantId: 'Chaat Hub 1' } }] },
+        { functionCalls: [{ name: 'search_restaurants', args: { search: 'Chaat Hub 1' } }] },
+        { functionCalls: [{ name: 'get_menu', args: { restaurantId: 'R001' } }] },
+        { text: 'Loaded **Chaat Hub 1** (R001).' },
+      ]),
+      mcpClient: mcp,
+      conversationStore: store,
+    });
+
+    // Invalid restaurantId must be blocked BEFORE hitting MCP.
+    expect(mcpCalls).toEqual([
+      { name: 'search_restaurants', args: { search: 'Chaat Hub 1' } },
+      { name: 'get_menu', args: { restaurantId: 'R001' } },
+    ]);
+    // Trace preserves the original failed attempt followed by successful recovery.
+    expect(result.toolTraces.map((t) => `${t.toolName}:${t.status}`)).toEqual([
+      'get_menu:error',
+      'search_restaurants:success',
+      'get_menu:success',
+    ]);
+    expect(result.toolTraces[0]?.errorCode).toBe('INVALID_RESTAURANT_ID');
+    expect(result.toolTraces[0]?.resultSummary).toContain('R001-R120');
   });
 });

@@ -1,8 +1,16 @@
 'use client';
 
 import { useState } from 'react';
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, Loader2, Wrench } from 'lucide-react';
-import { getToolDisplayMeta } from '@/lib/tool-labels';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  Wrench,
+} from 'lucide-react';
+import { getToolDisplayMeta, summarizeToolTraceStatus } from '@/lib/tool-labels';
 import type { ToolTraceItem } from '@/lib/types';
 
 interface ToolActivityPanelProps {
@@ -11,18 +19,12 @@ interface ToolActivityPanelProps {
 }
 
 export function ToolActivityPanel({ traces, defaultOpen = false }: ToolActivityPanelProps) {
-  const hasRunning = traces.some((t) => t.status === 'running');
-  const hasError = traces.some((t) => t.status === 'error');
-  const [open, setOpen] = useState(defaultOpen || hasRunning || hasError);
+  const summary = summarizeToolTraceStatus(traces);
+  const [open, setOpen] = useState(
+    defaultOpen || summary.state === 'running' || summary.state === 'attention',
+  );
 
-  if (traces.length === 0) return null;
-
-  const activeTrace = traces.find((t) => t.status === 'running');
-  const headerText = activeTrace
-    ? getToolDisplayMeta(activeTrace.toolName).runningLabel
-    : hasError
-      ? `${traces.length} step${traces.length === 1 ? '' : 's'} · attention needed`
-      : `${traces.length} step${traces.length === 1 ? '' : 's'} completed`;
+  if (summary.state === 'empty') return null;
 
   return (
     <div className="mb-2.5 overflow-hidden rounded-xl border border-line bg-canvas/80 text-xs">
@@ -33,14 +35,16 @@ export function ToolActivityPanel({ traces, defaultOpen = false }: ToolActivityP
         aria-expanded={open}
       >
         <span className="flex items-center gap-2 font-medium text-ink/80">
-          {hasRunning ? (
+          {summary.state === 'running' ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-brand" aria-hidden="true" />
-          ) : hasError ? (
+          ) : summary.state === 'attention' ? (
             <AlertCircle className="h-3.5 w-3.5 text-red-600" aria-hidden="true" />
+          ) : summary.state === 'recovered' ? (
+            <AlertTriangle className="h-3.5 w-3.5 text-warn" aria-hidden="true" />
           ) : (
             <Wrench className="h-3.5 w-3.5 text-safe" aria-hidden="true" />
           )}
-          {headerText}
+          {summary.headerText}
         </span>
         {open ? (
           <ChevronUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />

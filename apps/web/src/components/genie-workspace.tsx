@@ -40,6 +40,7 @@ import type {
 } from '@/lib/types';
 import { CartPanel } from './cart-panel';
 import { AllergenBadge, DietBadge } from './diet-badge';
+import { MarkdownMessage } from './markdown-message';
 import { OrderPreviewModal } from './order-preview-modal';
 import { ToolActivityPanel } from './tool-activity-panel';
 
@@ -708,7 +709,11 @@ export function GenieWorkspace({ initialSession }: { initialSession: SessionData
                       <ToolActivityPanel traces={msg.toolTraces} />
                     )}
                     {msg.content ? (
-                      <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+                      msg.role === 'assistant' ? (
+                        <MarkdownMessage content={msg.content} />
+                      ) : (
+                        <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+                      )
                     ) : msg.role === 'assistant' && streaming ? (
                       <span className="inline-flex items-center gap-1.5 text-xs text-muted">
                         <Loader2 className="h-3.5 w-3.5 animate-spin text-brand" />

@@ -31,6 +31,26 @@ function convertSchemaNode(node: unknown): Schema {
     schema.description = obj.description;
   }
 
+  if (typeof obj.pattern === 'string') {
+    schema.pattern = obj.pattern;
+  }
+
+  if (typeof obj.minLength === 'number' && Number.isFinite(obj.minLength)) {
+    schema.minLength = String(obj.minLength);
+  }
+
+  if (typeof obj.maxLength === 'number' && Number.isFinite(obj.maxLength)) {
+    schema.maxLength = String(obj.maxLength);
+  }
+
+  if (typeof obj.minimum === 'number' && Number.isFinite(obj.minimum)) {
+    schema.minimum = obj.minimum;
+  }
+
+  if (typeof obj.maximum === 'number' && Number.isFinite(obj.maximum)) {
+    schema.maximum = obj.maximum;
+  }
+
   if (Array.isArray(obj.enum) && obj.enum.every((v) => typeof v === 'string')) {
     schema.enum = obj.enum;
   }
